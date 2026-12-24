@@ -25,7 +25,7 @@ jobs:
         run: |
           pip install pygbag==0.9.2
           mkdir game
-          cp main.py game/
+          cp main.py *.png game/
           if [ -d sounds ]; then cp -r sounds game/; fi
           python -m pygbag --ume_block 0 --build game
           sed -i 's/ume_block *: *1/ume_block : 0/g' game/build/web/index.html

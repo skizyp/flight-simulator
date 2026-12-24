@@ -223,7 +223,9 @@ class Renderer:
         return (W / 2 - X * c - Y * s, VIEW_H / 2 + X * s - Y * c)
 
     def background(self, p):
-        self.screen.fill((125, 200, 245))
+        for i in range(20):
+            sky = (105 + i * 4, 180 + i * 3, 240 + i // 2)
+            pygame.draw.rect(self.screen, sky, (0, i * VIEW_H // 20, W, VIEW_H // 20 + 1))
         c, n = 1.0, 0.0
 
         def at(x, y):
@@ -293,6 +295,13 @@ class Renderer:
         pygame.draw.line(self.screen, INK, self.to_screen(complex(-3.4, blade), p.pitch),
                          self.to_screen(complex(-3.4, -blade), p.pitch), 7)
 
+    def tag(self, words, center, color):
+        img = self.bold.render(words, True, color)
+        box = img.get_rect(center=center).inflate(18, 8)
+        pygame.draw.rect(self.screen, WHITE, box, border_radius=12)
+        pygame.draw.rect(self.screen, color, box, 2, border_radius=12)
+        self.screen.blit(img, img.get_rect(center=box.center))
+
     def arrow(self, angle, force, color, name):
         ux, uy = math.cos(angle), -math.sin(angle)
         if force < 0:
@@ -307,8 +316,7 @@ class Renderer:
                 (end[0] + ux * head, end[1] + uy * head),
                 (end[0] - uy * head * .7, end[1] + ux * head * .7),
                 (end[0] + uy * head * .7, end[1] - ux * head * .7)])
-        label = self.bold.render(f"{name} {force * LB:,.0f} lb", True, color, WHITE)
-        self.screen.blit(label, label.get_rect(center=(end[0] + ux * 75, end[1] + uy * 30)))
+        self.tag(f"{name} {force * LB:,.0f} lb", (end[0] + ux * 75, end[1] + uy * 30), color)
 
     def slider(self, rect, frac, label):
         self.text(label, (rect.x, rect.y - 30), self.bold)
@@ -346,29 +354,30 @@ class Renderer:
                 f"Vertical speed {p.vy * FPM:+,.0f} ft/min    Pitch {math.degrees(p.pitch):+.0f}°")
         self.text(info, (W / 2, 20), self.bold, center=True)
         if p.crash_timer > 0:
-            self.text("Bump! Too hard a landing. Starting again...", (W / 2, 70), self.bold, RED, True)
+            self.text("That landing was too hard. Starting again...", (W / 2, 70), self.bold, RED, True)
         elif p.sep > 0.3:
-            self.text("STALL! Airflow separated: lower the angle.",
+            self.text("Stall! Lower the nose.",
                       (250, 60), self.bold, RED, True)
         if p.V * KNOTS > VNE:
-            self.text("OVERSPEED! Raise the nose or reduce thrust.", (W - 250, 60), self.bold, RED, True)
+            self.text("Too fast! Ease off the thrust.", (W - 250, 60), self.bold, RED, True)
         self.screen.set_clip(None)
         pygame.draw.rect(self.screen, (245, 248, 255), (0, VIEW_H, W, H - VIEW_H))
         aoa_bar, thr_bar = sliders
         self.joystick(aoa_bar, p.req_aoa)
         self.text(f"Actual angle of attack: {p.aoa:+.1f}°  (stall near 16°)", (340, 680), self.bold)
+        pygame.draw.line(self.screen, (70, 110, 160), (0, VIEW_H), (W, VIEW_H), 4)
         self.slider(thr_bar, p.throttle, f"Engine thrust: {p.thrust * LB:,.0f} lb ({p.throttle:.0%})")
 
 
 TOPICS = {
-    "Welcome": "Four forces act on a flying plane. Click an arrow to learn about it, or use the buttons on the left. This plane is only an example, so it stays still.",
-    "Lift": "Lift is the upward push from the wings. The wings turn air downwards, with lower pressure above than below. Faster air or a bigger angle of attack (before the stall) gives more lift. Lift acts at right angles to the oncoming air.",
-    "Gravity": "Gravity pulls the plane towards the ground. This pull is called weight. Our plane has a mass of 1,600 kg, so it weighs about 3,500 lb, and that does not change while you fly.",
-    "Thrust": "Thrust is the forward force. The engine spins the propeller, which pushes air backwards, so the air pushes the plane forwards. More thrust than drag lets the plane speed up or climb.",
-    "Drag": "Drag is the air resisting the plane. At the same angle, twice the speed gives four times the drag. A big angle of attack adds much more drag. In steady level flight, drag balances thrust and lift balances gravity.",
-    "Angle of attack": "This is the angle between the wing and the oncoming air. Watch the plane tilt: the air is pushed aside differently. A bigger angle gives more lift, but only up to a point. It is not the same as the angle to the ground.",
-    "Stall": "Above about 16 degrees the air cannot follow the top of the wing. It breaks away and swirls. Lift drops and drag grows. To recover, lower the nose to reduce the angle of attack. A stall is not the engine stopping.",
-    "How to fly": "Push thrust to full. At about 90 knots push the joystick up a little to take off, then bring it back to the middle. More thrust climbs, less thrust comes down. Land gently. The guide button brings you back here.",
+    "Welcome": "A flying plane has four forces acting on it. Click an arrow to see what each one does.",
+    "Lift": "Lift comes from the wings. They push air downwards, and the air pushes the wings up. Going faster gives more lift, and so does tilting the wing a bit more.",
+    "Gravity": "Gravity pulls the plane towards the ground. Our plane weighs about 3,500 lb, and that stays the same for the whole flight.",
+    "Thrust": "The engine turns the propeller. The propeller pushes air backwards, which pushes the plane forwards.",
+    "Drag": "Drag is the air holding the plane back. The faster you go, the stronger it gets. Twice the speed means four times the drag.",
+    "Angle of attack": "This is the angle between the wing and the air coming at it. A bigger angle gives more lift, but only up to a point.",
+    "Stall": "Past about 16 degrees the air can't stick to the top of the wing. You lose lift and get much more drag. Lower the nose to fix it.",
+    "How to fly": "Push the thrust all the way up. At about 90 knots, push the joystick up a little to take off, then let it sit in the middle. Less thrust brings you down.",
 }
 ARROWS = {"Lift": (0, -178, (40, 150, 70)), "Gravity": (0, 190, (130, 70, 180)),
           "Thrust": (210, 0, (220, 110, 0)), "Drag": (-210, 0, RED)}
@@ -400,9 +409,12 @@ class Guide:
         return False
 
     def button(self, rect, label, color):
-        pygame.draw.rect(self.view.screen, color, rect, border_radius=12)
-        pygame.draw.rect(self.view.screen, INK, rect, 3, border_radius=12)
-        self.view.text(label, rect.center, self.view.bold, center=True)
+        hover = rect.collidepoint(pygame.mouse.get_pos())
+        box = rect.move(0, -2 if hover else 0)
+        pygame.draw.rect(self.view.screen, (70, 110, 160), rect.move(0, 4), border_radius=14)
+        pygame.draw.rect(self.view.screen, color, box, border_radius=14)
+        pygame.draw.rect(self.view.screen, INK, box, 2, border_radius=14)
+        self.view.text(label, box.center, self.view.bold, center=True)
 
     def draw(self, dt):
         v, d = self.view, self.demo
@@ -425,10 +437,9 @@ class Guide:
             pygame.draw.polygon(v.screen, color, [
                 (end[0] + ux * 26, end[1] + uy * 26), (end[0] - uy * 18, end[1] + ux * 18),
                 (end[0] + uy * 18, end[1] - ux * 18)])
-            label = v.bold.render(name, True, color, WHITE)
-            v.screen.blit(label, label.get_rect(center=(end[0] + ux * 65, end[1] + uy * 42)))
+            v.tag(name, (end[0] + ux * 65, end[1] + uy * 42), color)
         v.text("How does a plane fly?", (W / 2, 30), v.bold, center=True)
-        v.text("Click an arrow!  (Arrow sizes here are just an example.)", (W / 2, 56), center=True)
+        v.text("Click an arrow to learn more. The arrow sizes here are only an example.", (W / 2, 56), center=True)
         for name, rect in self.buttons.items():
             self.button(rect, name, (255, 225, 120) if name == self.topic else WHITE)
         self.button(self.START, "START FLYING", (130, 220, 120))

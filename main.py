@@ -252,14 +252,12 @@ class Renderer:
         if p.V < 3:
             return
         self.flow.step(p, dt, -(45 + p.h * 4) / 45)
+        floor = -(45 + p.h * 4) / 45
         for trail in self.flow.air:
-            if len(trail) < 2:
-                continue
-            if trail[-1].imag < -(45 + p.h * 4) / 45:
-                continue
-            pts = [(W / 2 + w.real * 45, VIEW_H / 2 - w.imag * 45) for w in trail]
-            pygame.draw.lines(self.screen, (215, 240, 255), False, pts, 2)
-            pygame.draw.line(self.screen, WHITE, pts[-min(5, len(pts))], pts[-1], 3)
+            w = trail[-1]
+            if w.imag >= floor:
+                pygame.draw.circle(self.screen, WHITE,
+                                   (int(W / 2 + w.real * 45), int(VIEW_H / 2 - w.imag * 45)), 2)
 
     def eddies(self, p):
         if p.sep < 0.1 or p.V < 3:

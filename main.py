@@ -197,14 +197,14 @@ class Airflow:
                 trail[:] = [complex(random.uniform(-14, 14), w.imag - math.copysign(15, w.imag))]
 
 
-INK, WHITE, RED = (205, 222, 240), (14, 24, 40), (255, 90, 90)
-CYAN, DIM, PANEL = (90, 200, 235), (38, 62, 92), (10, 17, 30)
+INK, WHITE, RED = (36, 40, 50), (251, 249, 244), (168, 50, 40)
+CYAN, DIM, PANEL = (38, 84, 124), (196, 188, 170), (239, 234, 222)
 # Drawing
 class Renderer:
     def __init__(self, screen):
         self.screen = screen
-        self.font = pygame.font.SysFont("consolas,dejavusansmono,couriernew", 14)
-        self.bold = pygame.font.SysFont("consolas,dejavusansmono,couriernew", 17, bold=True)
+        self.font = pygame.font.Font(None, 20)
+        self.bold = pygame.font.Font(None, 25)
         self.clock_t = 0.0
         self.flow = Airflow()
         folder = os.path.dirname(os.path.abspath(__file__))
@@ -228,16 +228,16 @@ class Renderer:
     def background(self, p):
         self.screen.fill(PANEL)
         for x in range(int(-p.x * 4 % 100), W, 100):
-            pygame.draw.line(self.screen, (22, 38, 60), (x, 0), (x, VIEW_H))
+            pygame.draw.line(self.screen, (224, 218, 204), (x, 0), (x, VIEW_H))
         for y in range(int((VIEW_H / 2 + p.h * 4) % 100), VIEW_H, 100):
-            pygame.draw.line(self.screen, (22, 38, 60), (0, y), (W, y))
+            pygame.draw.line(self.screen, (224, 218, 204), (0, y), (W, y))
 
         def at(x, y):
             return (W / 2 + x, VIEW_H / 2 - y)
 
         drop = 45 + p.h * 4
         if drop < 900:
-            pygame.draw.polygon(self.screen, (20, 36, 44), [
+            pygame.draw.polygon(self.screen, (205, 199, 182), [
                 at(-1400, -drop), at(1400, -drop), at(1400, -drop - 1500), at(-1400, -drop - 1500)])
             for i in range(28):
                 x = (i * 100 - p.x * 4) % 2800 - 1400
@@ -251,7 +251,7 @@ class Renderer:
         for trail in self.flow.air:
             w = trail[-1]
             if w.imag >= floor:
-                pygame.draw.circle(self.screen, (70, 135, 175),
+                pygame.draw.circle(self.screen, (122, 148, 170),
                                    (int(W / 2 + w.real * 45), int(VIEW_H / 2 - w.imag * 45)), 2)
 
     def eddies(self, p):
@@ -269,7 +269,7 @@ class Renderer:
             spin = -side * self.clock_t * 5 + i
             pts = [self.to_screen(centre + cmath.rect(r * (0.4 + j / 20), spin - side * j * 0.4),
                                   p.pitch) for j in range(13)]
-            pygame.draw.lines(self.screen, (245, 110, 90), False, pts, 3)
+            pygame.draw.lines(self.screen, (168, 50, 40), False, pts, 3)
 
     def plane(self, p):
         for X in (-2.3, 0.3):                       # landing gear
@@ -337,9 +337,9 @@ class Renderer:
         self.plane(p)
         self.eddies(p)
         g = p.gamma
-        self.arrow(g + math.pi / 2, p.lift, (70, 220, 130), "Lift")
-        self.arrow(-math.pi / 2, p.weight, (180, 140, 255), "Weight")
-        self.arrow(p.pitch, p.thrust, (255, 180, 60), "Thrust")
+        self.arrow(g + math.pi / 2, p.lift, (46, 112, 74), "Lift")
+        self.arrow(-math.pi / 2, p.weight, (94, 68, 128), "Weight")
+        self.arrow(p.pitch, p.thrust, (176, 106, 24), "Thrust")
         self.arrow(g + math.pi, p.drag, RED, "Drag")
         info = (f"Airspeed {p.V * KNOTS:.0f} kt    Altitude {p.h * FEET:,.0f} ft    "
                 f"Vertical speed {p.vy * FPM:+,.0f} ft/min    Pitch {math.degrees(p.pitch):+.0f}°")
@@ -348,16 +348,25 @@ class Renderer:
             self.text(p.crash_reason + " Starting again...", (W / 2, 70), self.bold, RED, True)
         elif p.sep > 0.3:
             self.text("STALL: reduce angle of attack",
-                      (250, 60), self.bold, RED, True)
+                      (W - 260, 60), self.bold, RED, True)
         if p.V * KNOTS > VNE:
-            self.text("OVERSPEED: reduce thrust", (W - 250, 60), self.bold, RED, True)
-        data = (("CL", f"{p.cl:.2f}"), ("CD", f"{p.cd:.3f}"), ("L/D", f"{p.cl / p.cd:.1f}"),
-                ("rho", f"{p.rho:.3f} kg/m3"), ("q", f"{0.5 * p.rho * p.V ** 2:,.0f} Pa"),
-                ("path", f"{math.degrees(p.gamma):+.1f}°"))
-        for i, (name, value) in enumerate(data):
-            self.text(f"{name:<5}{value}", (20, 60 + i * 22), color=CYAN)
-        for i, formula in enumerate(("L = 1/2 rho V^2 S CL", "D = 1/2 rho V^2 S CD", "W = m g")):
-            self.text(formula, (W - 210, 100 + i * 22))
+            self.text("OVERSPEED: reduce thrust", (W - 260, 90), self.bold, RED, True)
+        card = pygame.Rect(14, 44, 390, 196)
+        pygame.draw.rect(self.screen, WHITE, card, border_radius=4)
+        pygame.draw.rect(self.screen, DIM, card, 2, border_radius=4)
+        rows = (
+            ("Lift   L = 1/2 x density x speed² x wing area x CL", INK),
+            (f"L = 0.5 x {p.rho:.3f} x {p.V:.1f}² x {p.AREA:.1f} x {p.cl:.2f} = {p.lift:,.0f} N", (46, 112, 74)),
+            ("Drag   D = 1/2 x density x speed² x wing area x CD", INK),
+            (f"D = 0.5 x {p.rho:.3f} x {p.V:.1f}² x {p.AREA:.1f} x {p.cd:.3f} = {p.drag:,.0f} N", RED),
+            ("Weight   W = mass x gravity", INK),
+            (f"W = {p.MASS:,.0f} x {p.G:.2f} = {p.weight:,.0f} N", (94, 68, 128)),
+            ("Thrust   T = throttle x maximum thrust", INK),
+            (f"T = {p.thrust / p.MAX_THRUST:.0%} x {p.MAX_THRUST:,.0f} = {p.thrust:,.0f} N", (176, 106, 24)),
+        )
+        for i, (line, color) in enumerate(rows):
+            self.text(line, (26, 54 + i * 22), color=color)
+        self.text("kg/m³, m/s, m²   (1 lb of force = 4.45 N)", (26, 248), color=CYAN)
         self.screen.set_clip(None)
         pygame.draw.rect(self.screen, PANEL, (0, VIEW_H, W, H - VIEW_H))
         aoa_bar, thr_bar = sliders
@@ -377,8 +386,8 @@ TOPICS = {
     "Stall": "A stall occurs when the critical angle of attack (about 16 degrees here) is exceeded and the flow separates. It is often met at low speed but can occur at any speed.",
     "How to fly": "Set full thrust. Rotate at about 80 kt, then centre the stick. Retract the gear in the climb. Reduce thrust to descend and lower the gear before landing.",
 }
-ARROWS = {"Lift": (0, -178, (70, 220, 130)), "Weight": (0, 190, (180, 140, 255)),
-          "Thrust": (210, 0, (255, 180, 60)), "Drag": (-210, 0, RED)}
+ARROWS = {"Lift": (0, -178, (46, 112, 74)), "Weight": (0, 190, (94, 68, 128)),
+          "Thrust": (210, 0, (176, 106, 24)), "Drag": (-210, 0, RED)}
 
 
 # The start page
@@ -432,6 +441,20 @@ class Guide:
     def picture(self, angle):
         v, blue = self.view, CYAN
         if self.topic == "Welcome":
+            card = pygame.Rect(790, 335, 395, 250)
+            pygame.draw.rect(v.screen, WHITE, card, border_radius=4)
+            pygame.draw.rect(v.screen, DIM, card, 2, border_radius=4)
+            v.text("Why take off INTO the wind?", (808, 347), v.bold)
+            rows = ("The wing only feels the air moving past it.",
+                    "This plane lifts off at about 80 kt of airspeed.",
+                    "", "20 kt headwind:  60 kt over the ground",
+                    "No wind:             80 kt over the ground",
+                    "20 kt tailwind:    100 kt over the ground", "",
+                    "Into wind means a shorter take-off run and a",
+                    "steeper climb over obstacles.",
+                    "(The flight model itself has no wind.)")
+            for i, line in enumerate(rows):
+                v.text(line, (808, 377 + i * 20), color=CYAN if 3 <= i <= 5 else INK)
             self.note("L = W : no vertical acceleration", (930, 170))
             self.note("T = D : constant airspeed", (930, 215))
         elif self.topic == "Lift":
@@ -487,24 +510,24 @@ class Guide:
         v.eddies(d)
         for name, (dx, dy, color) in ARROWS.items():
             if self.topic in ARROWS and name != self.topic:
-                color = tuple((c + 2 * 30) // 3 for c in color)
+                color = tuple((c + 2 * 215) // 3 for c in color)
             elif self.topic in ("Angle of attack", "Stall"):
                 continue                                 # keep the picture clear
             length = math.hypot(dx, dy)
             ux, uy = dx / length, dy / length
             end = (W / 2 + dx, VIEW_H / 2 + dy)
-            width = 16 if name == self.topic else 9
+            width = 9 if name == self.topic else 4
             pygame.draw.line(v.screen, color, (W / 2, VIEW_H / 2), end, width)
             pygame.draw.polygon(v.screen, color, [
-                (end[0] + ux * 26, end[1] + uy * 26), (end[0] - uy * 18, end[1] + ux * 18),
-                (end[0] + uy * 18, end[1] - ux * 18)])
+                (end[0] + ux * 22, end[1] + uy * 22), (end[0] - uy * 10, end[1] + ux * 10),
+                (end[0] + uy * 10, end[1] - ux * 10)])
             v.tag(name, (end[0] + ux * 65, end[1] + uy * 42), color)
         self.picture(angle)
-        v.text("FLIGHT DYNAMICS SIMULATOR", (W / 2, 30), v.bold, center=True)
+        v.text("THE PRINCIPLES OF FLIGHT", (W / 2, 30), v.bold, center=True)
         v.text("Select a force vector or a topic. Vector lengths here are illustrative.", (W / 2, 56), center=True)
         for name, rect in self.buttons.items():
-            self.button(rect, name, (105, 80, 20) if name == self.topic else WHITE)
-        self.button(self.START, "SIMULATE >", (20, 95, 75))
+            self.button(rect, name, (232, 214, 160) if name == self.topic else WHITE)
+        self.button(self.START, "Start the flight", (196, 216, 196))
         pygame.draw.rect(v.screen, PANEL, (0, VIEW_H, W, H - VIEW_H))
         v.text(self.topic, (40, VIEW_H + 15), v.bold)
         line, y = "", VIEW_H + 50
@@ -521,7 +544,7 @@ async def main():
     pygame.init()
     alarms = Warnings()
     screen = pygame.display.set_mode((W, H), 0 if sys.platform == "emscripten" else pygame.SCALED | pygame.RESIZABLE)
-    pygame.display.set_caption("FLIGHT DYNAMICS SIMULATOR")
+    pygame.display.set_caption("THE PRINCIPLES OF FLIGHT")
     plane, view, clock = Aircraft(), Renderer(screen), pygame.time.Clock()
     sliders = [pygame.Rect(52, 612, 136, 136), pygame.Rect(810, 715, 230, 12)]
     active, accumulator = None, 0.0
@@ -571,7 +594,7 @@ async def main():
         view.draw(plane, sliders, frame)
         guide.button(guide_button, "Guide", WHITE)
         guide.button(gear_button, "Gear DOWN" if plane.gear_down else "Gear UP",
-                     (20, 95, 75) if plane.gear_down else (105, 80, 20))
+                     (196, 216, 196) if plane.gear_down else (232, 214, 160))
         pygame.display.flip()
         await asyncio.sleep(0)
 

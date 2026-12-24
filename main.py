@@ -15,7 +15,7 @@ def smooth(t):
     return t * t * (3 - 2 * t)
 
 
-VNE = 220
+VNE = 250
 
 
 class Warnings:
@@ -42,7 +42,7 @@ class Warnings:
             name = "stall"
         elif flying and p.V * KNOTS > VNE:
             name = "overspeed"
-        elif flying and ft < 500 and p.vy * FPM < -1500:
+        elif flying and ft < 500 and p.vy * FPM < -3000:
             name = "sink_rate"
         elif flying and last > 500 >= ft:
             name, self.wait = "altitude", 0.0
@@ -53,7 +53,7 @@ class Warnings:
 
 # Flight physics
 class Aircraft:
-    MASS, G, AREA, ASPECT = 1600.0, 9.81, 13.5, 10.0
+    MASS, G, AREA, ASPECT = 1000.0, 9.81, 9.0, 7.0
     MAX_THRUST = 5500.0
     MAX_RATE = 25.0
 
@@ -74,8 +74,8 @@ class Aircraft:
         self.V = math.hypot(self.vx, self.vy)
         self.gamma = math.atan2(self.vy, self.vx) if self.V > 0.5 else 0.0
         self.rho = 1.225 * (1 - 2.25577e-5 * self.h) ** 4.2559
-        cl_att = 0.10 + 0.085 * self.aoa
-        cd_att = 0.025 + cl_att ** 2 / (math.pi * 0.8 * self.ASPECT)
+        cl_att = 0.02 + 0.085 * self.aoa
+        cd_att = 0.035 + cl_att ** 2 / (math.pi * 0.8 * self.ASPECT)
         cl_st = math.sin(2 * a)
         cd_st = 0.18 + 2 * math.sin(a) ** 2
         s = self.sep
@@ -127,7 +127,7 @@ class Aircraft:
         self.x += self.vx * dt
         self.h += self.vy * dt
         if self.h < 0:
-            if self.vy < -8 or self.pitch < math.radians(-6):
+            if self.vy < -13 or self.pitch < math.radians(-12):
                 self.crash_timer = 3.0
                 self.h = self.vx = self.vy = self.sep = 0.0
                 self.forces()
@@ -177,7 +177,7 @@ class Airflow:
         circ, side, free = 2.0 * p.cl, 1 if p.aoa >= 0 else -1, cmath.exp(1j * a)
         if not self.air:
             self.air = [[complex(random.uniform(-14, 14), random.uniform(-7, 7))] for _ in range(600)]
-        move = p.V * 0.09 * dt
+        move = p.V * 0.12 * dt
         for trail in self.air:
             w = trail[-1]
             for _ in range(2):
@@ -368,14 +368,14 @@ class Renderer:
 
 
 TOPICS = {
-    "Welcome": "A flying plane has four forces acting on it. Click an arrow to see what each one does.",
-    "Lift": "Lift comes from the wings. They push air downwards, and the air pushes the wings up. Going faster gives more lift, and so does tilting the wing a bit more.",
-    "Gravity": "Gravity pulls the plane towards the ground. Our plane weighs about 3,500 lb, and that stays the same for the whole flight.",
-    "Thrust": "The engine turns the propeller. The propeller pushes air backwards, which pushes the plane forwards.",
-    "Drag": "Drag is the air holding the plane back. The faster you go, the stronger it gets. Twice the speed means four times the drag.",
-    "Angle of attack": "This is the angle between the wing and the air coming at it. A bigger angle gives more lift, but only up to a point.",
-    "Stall": "Past about 16 degrees the air can't stick to the top of the wing. You lose lift and get much more drag. Lower the nose to fix it.",
-    "How to fly": "Push the thrust all the way up. At about 90 knots, push the joystick up a little to take off, then let it sit in the middle. Less thrust brings you down.",
+    "Welcome": "Four forces act on a plane. In steady, level flight they balance: lift equals gravity, and thrust equals drag. Click an arrow or a button.",
+    "Lift": "As the wing moves, it turns the air downwards. Pressure is lower above the wing than below it, so the wing is pushed up. More speed or a bigger angle of attack makes more lift.",
+    "Gravity": "Gravity pulls everything towards the centre of the Earth. The pull on our plane is its weight: about 2,200 lb. To stay level, the wings must make the same amount of lift.",
+    "Thrust": "The engine spins the propeller. The propeller throws air backwards, and that pushes the plane forwards. When thrust is bigger than drag, the plane can speed up or climb.",
+    "Drag": "Drag is the air resisting the plane as it pushes through. It grows quickly with speed: fly twice as fast at the same angle and drag is four times bigger.",
+    "Angle of attack": "The angle between the wing and the air coming towards it. It is not the same as how steeply the nose points above the ground. A bigger angle gives more lift, up to a limit.",
+    "Stall": "A stall happens when the angle of attack is too big (about 16 degrees) and the air breaks away from the wing. It often happens at low speed, because a slow wing needs a bigger angle, but it can happen at any speed.",
+    "How to fly": "Push thrust to full. At about 80 knots, push the joystick up a little to take off, then let it rest in the middle. Use less thrust to come down. If you stall, lower the nose.",
 }
 ARROWS = {"Lift": (0, -178, (40, 150, 70)), "Gravity": (0, 190, (130, 70, 180)),
           "Thrust": (210, 0, (220, 110, 0)), "Drag": (-210, 0, RED)}
@@ -414,19 +414,82 @@ class Guide:
         pygame.draw.rect(self.view.screen, INK, box, 2, border_radius=14)
         self.view.text(label, box.center, self.view.bold, center=True)
 
+    def note(self, words, pos, target=None, color=INK):
+        if target:
+            pygame.draw.line(self.view.screen, color, pos, target, 3)
+            pygame.draw.circle(self.view.screen, color, target, 6)
+        self.view.tag(words, pos, color)
+
+    def stream(self, start, end, color):
+        screen = self.view.screen
+        a, b = pygame.Vector2(start), pygame.Vector2(end)
+        u = (b - a).normalize()
+        side = pygame.Vector2(-u.y, u.x)
+        slide = u * ((self.view.clock_t * 12) % 16)      # arrows move along
+        pygame.draw.line(screen, color, a + slide, b + slide, 5)
+        pygame.draw.polygon(screen, color, [b + slide + u * 14, b + slide + side * 9, b + slide - side * 9])
+
+    def picture(self, angle):
+        v, blue = self.view, (30, 90, 190)
+        if self.topic == "Welcome":
+            self.note("Lift = Gravity: stays level", (930, 170))
+            self.note("Thrust = Drag: keeps the same speed", (930, 215))
+        elif self.topic == "Lift":
+            self.note("Lower pressure above", (830, 180), (640, 285), blue)
+            self.note("Higher pressure below", (850, 420), (640, 320), RED)
+            for y in (310, 345):
+                self.stream((430, y), (350, y + 30), blue)
+            self.note("Air is turned down", (340, 430), color=blue)
+        elif self.topic == "Gravity":
+            pygame.draw.ellipse(v.screen, (80, 165, 90), (150, 545, 900, 200))
+            self.note("Earth pulls downwards", (850, 470), (610, 440))
+        elif self.topic == "Thrust":
+            for y in (255, 345):
+                self.stream((730, y), (640, y), blue)
+                self.stream((480, y), (390, y), blue)
+            self.note("Propeller throws air backwards", (370, 200), (450, 255), blue)
+        elif self.topic == "Drag":
+            for y in (240, 290, 340):
+                self.stream((900, y), (840, y), RED)
+            self.note("Air pushes back against the plane", (890, 190), color=RED)
+        elif self.topic == "Angle of attack":
+            c = pygame.Vector2(W / 2, VIEW_H / 2)
+            a = math.radians(angle)
+            wing = pygame.Vector2(math.cos(a), -math.sin(a)) * 270
+            pygame.draw.line(v.screen, INK, c, c + wing, 4)
+            for x in range(0, 270, 24):                      # oncoming air, dashed
+                pygame.draw.line(v.screen, blue, c + (x, 0), c + (x + 14, 0), 4)
+            arc = [c + pygame.Vector2(math.cos(a * i / 12), -math.sin(a * i / 12)) * 240 for i in range(13)]
+            pygame.draw.lines(v.screen, RED, False, arc, 5)
+            self.note(f"Angle of attack: {angle:.0f}°", (940, 190), color=RED)
+            self.note("Wing line", (940, 235))
+            self.note("Oncoming air", (900, 350), color=blue)
+        elif self.topic == "Stall":
+            self.note("Air breaks away and swirls", (330, 170), (500, 270), RED)
+            self.note("Less lift, much more drag", (890, 430), color=RED)
+        elif self.topic == "How to fly":
+            steps = ("1. Full thrust", "2. Joystick up at 80 knots", "3. Let go to the middle",
+                     "4. Less thrust to land")
+            for i, step in enumerate(steps):
+                self.note(step, (940, 160 + 55 * i), color=blue)
+
     def draw(self, dt):
         v, d = self.view, self.demo
         v.clock_t += dt * 3
         angle = {"Stall": 21.0, "Angle of attack": 6 - 7 * math.cos(v.clock_t / 3)}.get(self.topic, 3.0)
         d.aoa, d.pitch = angle, math.radians(angle)
         d.sep = 1.0 if self.topic == "Stall" else 0.0
-        d.cl = 0.8 if d.sep else 0.1 + 0.085 * angle
+        d.cl = 0.8 if d.sep else 0.02 + 0.085 * angle
         d.x += dt * 10
         v.background(d)
         v.airflow(d, dt)
         v.plane(d)
         v.eddies(d)
         for name, (dx, dy, color) in ARROWS.items():
+            if self.topic in ARROWS and name != self.topic:
+                color = tuple((c + 2 * 225) // 3 for c in color)
+            elif self.topic in ("Angle of attack", "Stall"):
+                continue                                 # keep the picture clear
             length = math.hypot(dx, dy)
             ux, uy = dx / length, dy / length
             end = (W / 2 + dx, VIEW_H / 2 + dy)
@@ -436,8 +499,9 @@ class Guide:
                 (end[0] + ux * 26, end[1] + uy * 26), (end[0] - uy * 18, end[1] + ux * 18),
                 (end[0] + uy * 18, end[1] - ux * 18)])
             v.tag(name, (end[0] + ux * 65, end[1] + uy * 42), color)
+        self.picture(angle)
         v.text("How does a plane fly?", (W / 2, 30), v.bold, center=True)
-        v.text("Click an arrow to learn more. The arrow sizes here are only an example.", (W / 2, 56), center=True)
+        v.text("Click an arrow or a button to see how it works.", (W / 2, 56), center=True)
         for name, rect in self.buttons.items():
             self.button(rect, name, (255, 225, 120) if name == self.topic else WHITE)
         self.button(self.START, "START FLYING", (130, 220, 120))

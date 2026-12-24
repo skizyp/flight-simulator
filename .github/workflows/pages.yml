@@ -27,7 +27,7 @@ jobs:
           mkdir game
           cp main.py game/
           if [ -d sounds ]; then cp -r sounds game/; fi
-          python -m pygbag --build game
+          python -m pygbag --ume_block 0 --build game
       - uses: actions/upload-pages-artifact@v3
         with:
           path: game/build/web

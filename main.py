@@ -67,6 +67,7 @@ class Aircraft:
         self.aoa, self.sep = 3.0, 0.0
         self.nose, self.q = math.radians(3), 0.0
         self.crash_timer, self.on_ground = 0.0, False
+        self.gear_down, self.gear, self.crash_reason = True, 1.0, ""
         self.forces()
 
     def forces(self):
@@ -75,12 +76,12 @@ class Aircraft:
         self.gamma = math.atan2(self.vy, self.vx) if self.V > 0.5 else 0.0
         self.rho = 1.225 * (1 - 2.25577e-5 * self.h) ** 4.2559
         cl_att = 0.02 + 0.085 * self.aoa
-        cd_att = 0.035 + cl_att ** 2 / (math.pi * 0.8 * self.ASPECT)
+        cd_att = 0.027 + cl_att ** 2 / (math.pi * 0.8 * self.ASPECT)
         cl_st = math.sin(2 * a)
         cd_st = 0.18 + 2 * math.sin(a) ** 2
         s = self.sep
         self.cl = (1 - s) * cl_att + s * cl_st
-        self.cd = (1 - s) * cd_att + s * cd_st
+        self.cd = (1 - s) * cd_att + s * cd_st + 0.015 * self.gear   # wheels add drag
         q = 0.5 * self.rho * self.V ** 2
         # lift and drag formulas
         self.lift = q * self.AREA * self.cl
@@ -96,6 +97,8 @@ class Aircraft:
                 self.reset()
             return
         limit = math.radians(self.MAX_RATE)
+        move = dt / 2                               # gear takes 2 seconds
+        self.gear += max(-move, min(move, self.gear_down - self.gear))
         target = self.req_aoa
         if self.req_aoa == 3.0 and self.h > 0 and self.V > 15:
             steady = math.asin(max(-0.5, min(0.5, (self.thrust - self.drag) / self.weight)))
@@ -127,7 +130,9 @@ class Aircraft:
         self.x += self.vx * dt
         self.h += self.vy * dt
         if self.h < 0:
-            if self.vy < -13 or self.pitch < math.radians(-12):
+            if self.vy < -16 or self.pitch < math.radians(-12) or self.gear < 0.95:
+                self.crash_reason = ("You landed without the wheels down!" if self.gear < 0.95
+                                     else "That landing was too hard.")
                 self.crash_timer = 3.0
                 self.h = self.vx = self.vy = self.sep = 0.0
                 self.forces()
@@ -143,13 +148,6 @@ class Airflow:
 
     def __init__(self):
         self.air = []
-
-    def airfoil(self):
-        pts = []
-        for i in range(60):
-            z = self.MU + self.R * cmath.exp(1j * math.tau * i / 60)
-            pts.append(z + 1 / z)
-        return pts
 
     def velocity(self, z, a, circ):
         root = cmath.sqrt(z - 2) * cmath.sqrt(z + 2)
@@ -199,15 +197,20 @@ class Airflow:
                 trail[:] = [complex(random.uniform(-14, 14), w.imag - math.copysign(15, w.imag))]
 
 
-INK, WHITE, RED = (35, 45, 70), (255, 255, 255), (225, 60, 60)
+INK, WHITE, RED = (205, 222, 240), (14, 24, 40), (255, 90, 90)
+CYAN, DIM, PANEL = (90, 200, 235), (38, 62, 92), (10, 17, 30)
 # Drawing
 class Renderer:
     def __init__(self, screen):
         self.screen = screen
-        self.font = pygame.font.SysFont("arial", 15)
-        self.bold = pygame.font.SysFont("arial", 19, bold=True)
+        self.font = pygame.font.SysFont("consolas,dejavusansmono,couriernew", 14)
+        self.bold = pygame.font.SysFont("consolas,dejavusansmono,couriernew", 17, bold=True)
         self.clock_t = 0.0
         self.flow = Airflow()
+        folder = os.path.dirname(os.path.abspath(__file__))
+        self.body, self.wheel, self.prop = (
+            pygame.image.load(os.path.join(folder, name + ".png")).convert_alpha()
+            for name in ("plane", "wheel", "prop"))
         random.seed(3)
         self.clouds = [(i % 5 * 320 + random.uniform(0, 150), i // 5 * 320 + random.uniform(0, 150),
                         random.uniform(0.6, 1.2)) for i in range(25)]
@@ -223,30 +226,22 @@ class Renderer:
         return (W / 2 - X * c - Y * s, VIEW_H / 2 + X * s - Y * c)
 
     def background(self, p):
-        for i in range(20):
-            sky = (105 + i * 4, 180 + i * 3, 240 + i // 2)
-            pygame.draw.rect(self.screen, sky, (0, i * VIEW_H // 20, W, VIEW_H // 20 + 1))
-        c, n = 1.0, 0.0
+        self.screen.fill(PANEL)
+        for x in range(int(-p.x * 4 % 100), W, 100):
+            pygame.draw.line(self.screen, (22, 38, 60), (x, 0), (x, VIEW_H))
+        for y in range(int((VIEW_H / 2 + p.h * 4) % 100), VIEW_H, 100):
+            pygame.draw.line(self.screen, (22, 38, 60), (0, y), (W, y))
 
         def at(x, y):
-            return (W / 2 + x * c + y * n, VIEW_H / 2 + x * n - y * c)
+            return (W / 2 + x, VIEW_H / 2 - y)
 
-        pygame.draw.circle(self.screen, (255, 225, 80), at(-480, 215), 42)
-        for cx, cy, k in self.clouds:
-            x = (cx - p.x * 3 * k) % 1600 - 800
-            y = (cy - p.h * 3 * k) % 1600 - 800
-            for dx, dy, r in ((-25, 4, 26), (8, 20, 34), (45, 26, 36), (80, 12, 30), (108, 3, 23)):
-                pygame.draw.circle(self.screen, (240, 250, 255), at(x + dx * k, y + dy * k), int(r * k))
-            pygame.draw.polygon(self.screen, (240, 250, 255), [
-                at(x - 30 * k, y + 8 * k), at(x + 115 * k, y + 8 * k),
-                at(x + 115 * k, y - 20 * k), at(x - 30 * k, y - 20 * k)])
         drop = 45 + p.h * 4
         if drop < 900:
-            pygame.draw.polygon(self.screen, (95, 185, 85), [
+            pygame.draw.polygon(self.screen, (20, 36, 44), [
                 at(-1400, -drop), at(1400, -drop), at(1400, -drop - 1500), at(-1400, -drop - 1500)])
             for i in range(28):
                 x = (i * 100 - p.x * 4) % 2800 - 1400
-                pygame.draw.line(self.screen, WHITE, at(x, -drop - 15), at(x + 45, -drop - 15), 6)
+                pygame.draw.line(self.screen, CYAN, at(x, -drop - 15), at(x + 45, -drop - 15), 6)
 
     def airflow(self, p, dt):
         if p.V < 3:
@@ -256,7 +251,7 @@ class Renderer:
         for trail in self.flow.air:
             w = trail[-1]
             if w.imag >= floor:
-                pygame.draw.circle(self.screen, WHITE,
+                pygame.draw.circle(self.screen, (70, 135, 175),
                                    (int(W / 2 + w.real * 45), int(VIEW_H / 2 - w.imag * 45)), 2)
 
     def eddies(self, p):
@@ -277,27 +272,25 @@ class Renderer:
             pygame.draw.lines(self.screen, (245, 110, 90), False, pts, 3)
 
     def plane(self, p):
-        def poly(coords, color):
-            pts = [self.to_screen(complex(*c), p.pitch) for c in coords]
-            pygame.draw.polygon(self.screen, color, pts)
-            pygame.draw.polygon(self.screen, INK, pts, 3)
-        poly([(2.4, 0.3), (3.3, 1.6), (3.9, 1.6), (3.8, 0.1)], (250, 180, 40))
-        poly([(-3.3, 0), (-3, 0.5), (-2, 0.65), (-0.5, 0.65), (3.8, 0.2),
-              (3.8, -0.05), (0.5, -0.6), (-2.5, -0.55), (-3.1, -0.35)], (235, 75, 70))
-        poly([(-2, 0.55), (-1.3, 1.05), (-0.3, 1.0), (0.2, 0.55)], (190, 235, 255))
-        poly([(3.0, 0.1), (3.9, 0.2), (4.1, 0.0), (3.1, -0.05)], (250, 180, 40))
-        poly([(z.real, z.imag) for z in self.flow.airfoil()], (255, 210, 60))
-        for x in (-2.3, 0.3):
-            pygame.draw.circle(self.screen, INK, self.to_screen(complex(x, -0.85), p.pitch), 11)
-        blade = 0.9 * math.sin(self.clock_t * (8 + 40 * p.throttle))
-        pygame.draw.line(self.screen, INK, self.to_screen(complex(-3.4, blade), p.pitch),
-                         self.to_screen(complex(-3.4, -blade), p.pitch), 7)
+        for X in (-2.3, 0.3):                       # landing gear
+            wheel = self.to_screen(complex(X, -0.25 - 0.65 * p.gear), p.pitch)
+            top = self.to_screen(complex(X, -0.2), p.pitch)
+            pygame.draw.line(self.screen, INK, top, wheel, 6)
+            self.screen.blit(self.wheel, self.wheel.get_rect(center=wheel))
+        self.sprite(self.body, (W / 2, VIEW_H / 2), p.pitch)
+        spin = abs(math.sin(self.clock_t * (8 + 40 * p.throttle)))
+        blade = pygame.transform.smoothscale(self.prop, (12, 10 + int(80 * spin)))
+        self.sprite(blade, self.to_screen(complex(-3.6, 0), p.pitch), p.pitch)
+
+    def sprite(self, image, centre, pitch):
+        turned = pygame.transform.rotozoom(image, math.degrees(pitch), 1)
+        self.screen.blit(turned, turned.get_rect(center=centre))
 
     def tag(self, words, center, color):
         img = self.bold.render(words, True, color)
         box = img.get_rect(center=center).inflate(18, 8)
-        pygame.draw.rect(self.screen, WHITE, box, border_radius=12)
-        pygame.draw.rect(self.screen, color, box, 2, border_radius=12)
+        pygame.draw.rect(self.screen, WHITE, box, border_radius=4)
+        pygame.draw.rect(self.screen, color, box, 2, border_radius=4)
         self.screen.blit(img, img.get_rect(center=box.center))
 
     def arrow(self, angle, force, color, name):
@@ -318,23 +311,23 @@ class Renderer:
 
     def slider(self, rect, frac, label):
         self.text(label, (rect.x, rect.y - 30), self.bold)
-        pygame.draw.rect(self.screen, (180, 195, 215), rect, border_radius=6)
+        pygame.draw.rect(self.screen, DIM, rect, border_radius=6)
         x = rect.x + frac * rect.w
-        pygame.draw.rect(self.screen, (80, 140, 230), (rect.x, rect.y, x - rect.x, rect.h), border_radius=6)
-        pygame.draw.circle(self.screen, (250, 150, 40), (x, rect.centery), 14)
+        pygame.draw.rect(self.screen, CYAN, (rect.x, rect.y, x - rect.x, rect.h), border_radius=6)
+        pygame.draw.circle(self.screen, CYAN, (x, rect.centery), 14)
 
     def joystick(self, rect, req):
-        self.text(f"Requested angle of attack: {req:+.1f}°", (340, 640), self.bold)
+        self.text(f"Commanded AoA: {req:+.1f}°", (340, 640), self.bold)
         cx, cy = rect.center
-        pygame.draw.circle(self.screen, (180, 195, 215), (cx, cy), rect.w // 2)
+        pygame.draw.circle(self.screen, DIM, (cx, cy), rect.w // 2)
         pygame.draw.circle(self.screen, INK, (cx, cy), rect.w // 2, 3)
         u = (req - 3) / 17 if req >= 3 else (req - 3) / 13
         y = cy - 46 * math.copysign(abs(u) ** (1 / 1.5), u)
         pygame.draw.line(self.screen, INK, (cx, cy), (cx, y), 8)
-        pygame.draw.circle(self.screen, (250, 150, 40), (cx, y), 22)
+        pygame.draw.circle(self.screen, CYAN, (cx, y), 22)
         pygame.draw.circle(self.screen, INK, (cx, y), 22, 3)
-        self.text("Nose UP", (cx + 75, cy - 50), self.bold)
-        self.text("Nose DOWN", (cx + 75, cy + 30), self.bold)
+        self.text("PITCH UP", (cx + 75, cy - 50), self.bold)
+        self.text("PITCH DOWN", (cx + 75, cy + 30), self.bold)
 
     def draw(self, p, sliders, dt):
         self.clock_t += dt * p.V / 50 * 3
@@ -344,41 +337,48 @@ class Renderer:
         self.plane(p)
         self.eddies(p)
         g = p.gamma
-        self.arrow(g + math.pi / 2, p.lift, (40, 150, 70), "Lift")
-        self.arrow(-math.pi / 2, p.weight, (130, 70, 180), "Gravity")
-        self.arrow(p.pitch, p.thrust, (220, 110, 0), "Thrust")
+        self.arrow(g + math.pi / 2, p.lift, (70, 220, 130), "Lift")
+        self.arrow(-math.pi / 2, p.weight, (180, 140, 255), "Weight")
+        self.arrow(p.pitch, p.thrust, (255, 180, 60), "Thrust")
         self.arrow(g + math.pi, p.drag, RED, "Drag")
         info = (f"Airspeed {p.V * KNOTS:.0f} kt    Altitude {p.h * FEET:,.0f} ft    "
                 f"Vertical speed {p.vy * FPM:+,.0f} ft/min    Pitch {math.degrees(p.pitch):+.0f}°")
         self.text(info, (W / 2, 20), self.bold, center=True)
         if p.crash_timer > 0:
-            self.text("That landing was too hard. Starting again...", (W / 2, 70), self.bold, RED, True)
+            self.text(p.crash_reason + " Starting again...", (W / 2, 70), self.bold, RED, True)
         elif p.sep > 0.3:
-            self.text("Stall! Lower the nose.",
+            self.text("STALL: reduce angle of attack",
                       (250, 60), self.bold, RED, True)
         if p.V * KNOTS > VNE:
-            self.text("Too fast! Ease off the thrust.", (W - 250, 60), self.bold, RED, True)
+            self.text("OVERSPEED: reduce thrust", (W - 250, 60), self.bold, RED, True)
+        data = (("CL", f"{p.cl:.2f}"), ("CD", f"{p.cd:.3f}"), ("L/D", f"{p.cl / p.cd:.1f}"),
+                ("rho", f"{p.rho:.3f} kg/m3"), ("q", f"{0.5 * p.rho * p.V ** 2:,.0f} Pa"),
+                ("path", f"{math.degrees(p.gamma):+.1f}°"))
+        for i, (name, value) in enumerate(data):
+            self.text(f"{name:<5}{value}", (20, 60 + i * 22), color=CYAN)
+        for i, formula in enumerate(("L = 1/2 rho V^2 S CL", "D = 1/2 rho V^2 S CD", "W = m g")):
+            self.text(formula, (W - 210, 100 + i * 22))
         self.screen.set_clip(None)
-        pygame.draw.rect(self.screen, (245, 248, 255), (0, VIEW_H, W, H - VIEW_H))
+        pygame.draw.rect(self.screen, PANEL, (0, VIEW_H, W, H - VIEW_H))
         aoa_bar, thr_bar = sliders
         self.joystick(aoa_bar, p.req_aoa)
-        self.text(f"Actual angle of attack: {p.aoa:+.1f}°  (stall near 16°)", (340, 680), self.bold)
-        pygame.draw.line(self.screen, (70, 110, 160), (0, VIEW_H), (W, VIEW_H), 4)
+        self.text(f"Actual AoA: {p.aoa:+.1f}°   Critical: ~16°", (340, 680), self.bold)
+        pygame.draw.line(self.screen, DIM, (0, VIEW_H), (W, VIEW_H), 4)
         self.slider(thr_bar, p.throttle, f"Engine thrust: {p.thrust * LB:,.0f} lb ({p.throttle:.0%})")
 
 
 TOPICS = {
-    "Welcome": "Four forces act on a plane. In steady, level flight they balance: lift equals gravity, and thrust equals drag. Click an arrow or a button.",
-    "Lift": "As the wing moves, it turns the air downwards. Pressure is lower above the wing than below it, so the wing is pushed up. More speed or a bigger angle of attack makes more lift.",
-    "Gravity": "Gravity pulls everything towards the centre of the Earth. The pull on our plane is its weight: about 2,200 lb. To stay level, the wings must make the same amount of lift.",
-    "Thrust": "The engine spins the propeller. The propeller throws air backwards, and that pushes the plane forwards. When thrust is bigger than drag, the plane can speed up or climb.",
-    "Drag": "Drag is the air resisting the plane as it pushes through. It grows quickly with speed: fly twice as fast at the same angle and drag is four times bigger.",
-    "Angle of attack": "The angle between the wing and the air coming towards it. It is not the same as how steeply the nose points above the ground. A bigger angle gives more lift, up to a limit.",
-    "Stall": "A stall happens when the angle of attack is too big (about 16 degrees) and the air breaks away from the wing. It often happens at low speed, because a slow wing needs a bigger angle, but it can happen at any speed.",
-    "How to fly": "Push thrust to full. At about 80 knots, push the joystick up a little to take off, then let it rest in the middle. Use less thrust to come down. If you stall, lower the nose.",
+    "Welcome": "An aircraft in flight is acted on by four forces. In steady, level flight they are in equilibrium: L = W and T = D. Select a force or topic.",
+    "Lift": "L = 1/2 rho V^2 S CL. The wing deflects air downwards and creates lower pressure above than below. Lift acts at 90 degrees to the relative airflow.",
+    "Weight": "W = m g = 1000 kg x 9.81 m/s^2 = 9,810 N (2,205 lbf). It acts towards the centre of the Earth and stays constant in this model.",
+    "Thrust": "The propeller accelerates air rearwards, and the reaction pushes the aircraft forwards. Excess thrust (T > D) is available to accelerate or climb.",
+    "Drag": "D = 1/2 rho V^2 S CD. It opposes motion through the air. CD includes parasite drag, induced drag (from making lift) and landing gear drag.",
+    "Angle of attack": "The angle between the wing chord line and the relative airflow. It is not pitch attitude. CL rises almost linearly with it until the critical angle.",
+    "Stall": "A stall occurs when the critical angle of attack (about 16 degrees here) is exceeded and the flow separates. It is often met at low speed but can occur at any speed.",
+    "How to fly": "Set full thrust. Rotate at about 80 kt, then centre the stick. Retract the gear in the climb. Reduce thrust to descend and lower the gear before landing.",
 }
-ARROWS = {"Lift": (0, -178, (40, 150, 70)), "Gravity": (0, 190, (130, 70, 180)),
-          "Thrust": (210, 0, (220, 110, 0)), "Drag": (-210, 0, RED)}
+ARROWS = {"Lift": (0, -178, (70, 220, 130)), "Weight": (0, 190, (180, 140, 255)),
+          "Thrust": (210, 0, (255, 180, 60)), "Drag": (-210, 0, RED)}
 
 
 # The start page
@@ -390,7 +390,7 @@ class Guide:
         names = ("Angle of attack", "Stall", "How to fly")
         self.buttons = {n: pygame.Rect(25, 390 + 60 * i, 190, 46) for i, n in enumerate(names)}
         self.demo = SimpleNamespace(V=45, gamma=0.0, pitch=0.05, aoa=3.0, cl=0.36,
-                                    sep=0.0, h=600, x=0.0, throttle=0.3)
+                                    sep=0.0, h=600, x=0.0, throttle=0.3, gear=1.0)
 
     def click(self, pos):
         if self.START.collidepoint(pos):
@@ -409,9 +409,9 @@ class Guide:
     def button(self, rect, label, color):
         hover = rect.collidepoint(pygame.mouse.get_pos())
         box = rect.move(0, -2 if hover else 0)
-        pygame.draw.rect(self.view.screen, (70, 110, 160), rect.move(0, 4), border_radius=14)
-        pygame.draw.rect(self.view.screen, color, box, border_radius=14)
-        pygame.draw.rect(self.view.screen, INK, box, 2, border_radius=14)
+        pygame.draw.rect(self.view.screen, DIM, rect.move(0, 4), border_radius=4)
+        pygame.draw.rect(self.view.screen, color, box, border_radius=4)
+        pygame.draw.rect(self.view.screen, INK, box, 2, border_radius=4)
         self.view.text(label, box.center, self.view.bold, center=True)
 
     def note(self, words, pos, target=None, color=INK):
@@ -430,19 +430,19 @@ class Guide:
         pygame.draw.polygon(screen, color, [b + slide + u * 14, b + slide + side * 9, b + slide - side * 9])
 
     def picture(self, angle):
-        v, blue = self.view, (30, 90, 190)
+        v, blue = self.view, CYAN
         if self.topic == "Welcome":
-            self.note("Lift = Gravity: stays level", (930, 170))
-            self.note("Thrust = Drag: keeps the same speed", (930, 215))
+            self.note("L = W : no vertical acceleration", (930, 170))
+            self.note("T = D : constant airspeed", (930, 215))
         elif self.topic == "Lift":
             self.note("Lower pressure above", (830, 180), (640, 285), blue)
             self.note("Higher pressure below", (850, 420), (640, 320), RED)
             for y in (310, 345):
                 self.stream((430, y), (350, y + 30), blue)
             self.note("Air is turned down", (340, 430), color=blue)
-        elif self.topic == "Gravity":
+        elif self.topic == "Weight":
             pygame.draw.ellipse(v.screen, (80, 165, 90), (150, 545, 900, 200))
-            self.note("Earth pulls downwards", (850, 470), (610, 440))
+            self.note("W = m g", (850, 470), (610, 440))
         elif self.topic == "Thrust":
             for y in (255, 345):
                 self.stream((730, y), (640, y), blue)
@@ -487,7 +487,7 @@ class Guide:
         v.eddies(d)
         for name, (dx, dy, color) in ARROWS.items():
             if self.topic in ARROWS and name != self.topic:
-                color = tuple((c + 2 * 225) // 3 for c in color)
+                color = tuple((c + 2 * 30) // 3 for c in color)
             elif self.topic in ("Angle of attack", "Stall"):
                 continue                                 # keep the picture clear
             length = math.hypot(dx, dy)
@@ -500,12 +500,12 @@ class Guide:
                 (end[0] + uy * 18, end[1] - ux * 18)])
             v.tag(name, (end[0] + ux * 65, end[1] + uy * 42), color)
         self.picture(angle)
-        v.text("How does a plane fly?", (W / 2, 30), v.bold, center=True)
-        v.text("Click an arrow or a button to see how it works.", (W / 2, 56), center=True)
+        v.text("FLIGHT DYNAMICS SIMULATOR", (W / 2, 30), v.bold, center=True)
+        v.text("Select a force vector or a topic. Vector lengths here are illustrative.", (W / 2, 56), center=True)
         for name, rect in self.buttons.items():
-            self.button(rect, name, (255, 225, 120) if name == self.topic else WHITE)
-        self.button(self.START, "START FLYING", (130, 220, 120))
-        pygame.draw.rect(v.screen, (245, 248, 255), (0, VIEW_H, W, H - VIEW_H))
+            self.button(rect, name, (105, 80, 20) if name == self.topic else WHITE)
+        self.button(self.START, "SIMULATE >", (20, 95, 75))
+        pygame.draw.rect(v.screen, PANEL, (0, VIEW_H, W, H - VIEW_H))
         v.text(self.topic, (40, VIEW_H + 15), v.bold)
         line, y = "", VIEW_H + 50
         for word in TOPICS[self.topic].split():
@@ -521,10 +521,11 @@ async def main():
     pygame.init()
     alarms = Warnings()
     screen = pygame.display.set_mode((W, H), 0 if sys.platform == "emscripten" else pygame.SCALED | pygame.RESIZABLE)
-    pygame.display.set_caption("How does a plane fly?")
+    pygame.display.set_caption("FLIGHT DYNAMICS SIMULATOR")
     plane, view, clock = Aircraft(), Renderer(screen), pygame.time.Clock()
-    sliders = [pygame.Rect(52, 612, 136, 136), pygame.Rect(810, 690, 350, 12)]
+    sliders = [pygame.Rect(52, 612, 136, 136), pygame.Rect(810, 715, 230, 12)]
     active, accumulator = None, 0.0
+    gear_button = pygame.Rect(1062, 698, 128, 46)
     guide, in_guide = Guide(view), True
     guide_button = pygame.Rect(W - 130, 40, 110, 38)
     while True:
@@ -537,6 +538,8 @@ async def main():
                 if in_guide:
                     in_guide = not guide.click(e.pos)
                     continue
+                if gear_button.collidepoint(e.pos) and plane.h > 1:
+                    plane.gear_down = not plane.gear_down
                 if guide_button.collidepoint(e.pos):
                     in_guide, active = True, None
                     continue
@@ -567,6 +570,8 @@ async def main():
         alarms.update(plane, frame)
         view.draw(plane, sliders, frame)
         guide.button(guide_button, "Guide", WHITE)
+        guide.button(gear_button, "Gear DOWN" if plane.gear_down else "Gear UP",
+                     (20, 95, 75) if plane.gear_down else (105, 80, 20))
         pygame.display.flip()
         await asyncio.sleep(0)
 

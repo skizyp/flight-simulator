@@ -54,7 +54,7 @@ class Warnings:
 # Flight physics
 class Aircraft:
     MASS, G, AREA, ASPECT = 1000.0, 9.81, 9.0, 7.0
-    MAX_THRUST = 5500.0
+    MAX_THRUST = 4500.0
     MAX_RATE = 25.0
 
     def __init__(self):
@@ -66,7 +66,7 @@ class Aircraft:
         self.vx, self.vy = 0.0, 0.0
         self.aoa, self.sep = 0.0, 0.0
         self.nose, self.q = 0.0, 0.0
-        self.crash_timer, self.on_ground = 0.0, False
+        self.crash_timer, self.on_ground, self.crash = 0.0, True, None
         self.gear_down, self.gear, self.crash_reason = True, 1.0, ""
         self.brake_out, self.brake = False, 0.0
         self.forces()
@@ -77,7 +77,8 @@ class Aircraft:
         self.gamma = math.atan2(self.vy, self.vx) if self.V > 0.5 else 0.0
         self.rho = 1.225 * (1 - 2.25577e-5 * self.h) ** 4.2559
         cl_att = 0.02 + 0.085 * self.aoa
-        cd_att = 0.027 + cl_att ** 2 / (math.pi * 0.8 * self.ASPECT)
+        cd_att = 0.027 + cl_att ** 2 / (math.pi * 0.65 * self.ASPECT)
+        cd_att += 0.0004 * max(0, abs(self.aoa) - 6) ** 2 + 0.00008 * (self.req_aoa - 3) ** 2
         cl_st = math.sin(2 * a)
         cd_st = 0.18 + 2 * math.sin(a) ** 2
         s = self.sep
@@ -109,10 +110,15 @@ class Aircraft:
             target -= max(-4.0, min(4.0, nudge))
             target = min(target, max(self.req_aoa, 13.0))
         # nose turns slowly towards the joystick angle
-        if 0 < self.h < 40 and self.vy < -2 and self.gear_down and self.req_aoa >= 3:
-            target = max(target, 3 + min(9.0, -self.vy - 2))     # landing help: flare
+        height = self.h - self.floor()
+        if (not self.on_ground and height < 60 and self.vy < 0 and self.gear > 0.95
+                and self.req_aoa >= 3 and self.throttle < 0.6 and self.V > 25):
+            wanted_sink = -max(1.5, height * 0.15)
+            load = 1 + max(-0.2, min(0.6, (wanted_sink - self.vy) * 0.25))
+            cl = load * self.weight / (0.5 * self.rho * self.V ** 2 * self.AREA)
+            target = max(-2.0, min(12.0, (cl - 0.02) / 0.085))
         speed = math.hypot(self.vx, self.vy)
-        if self.h <= 0.05:
+        if self.on_ground:
             # On its wheels the nose only lifts if you pull up with enough airflow
             pull = max(0.0, self.req_aoa - 3)
             wanted = min(13.0, 3 + pull) * smooth((speed - 22) / 12) if pull else 0.0
@@ -122,7 +128,7 @@ class Aircraft:
         self.q += (turn - 4.5 * self.q) * dt
         self.q = max(-limit, min(limit, self.q))
         self.nose += self.q * dt
-        if self.h <= 0 and self.nose < 0:          # the nose wheel holds the front up
+        if self.on_ground and self.nose < 0:          # the nose wheel holds the front up
             self.nose, self.q = 0.0, 0.0
         flight_path = math.atan2(self.vy, self.vx) if math.hypot(self.vx, self.vy) > 0.5 else 0.0
         self.aoa = math.degrees(math.remainder(self.nose - flight_path, math.tau))
@@ -133,10 +139,11 @@ class Aircraft:
         fx = self.thrust * math.cos(self.pitch) - self.drag * cg - self.lift * sg
         fy = (self.thrust * math.sin(self.pitch) - self.drag * sg
               + self.lift * cg - self.weight)
-        self.on_ground = self.h <= 0 and fy <= 0
+        self.on_ground = self.h <= self.floor() + 0.05 and fy <= 0
         if self.on_ground:
             if self.vx > 0:
-                fx -= (0.25 if self.throttle < 0.05 else 0.03) * -fy
+                grip = 0.25 if self.throttle < 0.05 else 0.03
+                fx -= (0.6 if self.gear < 0.95 else grip) * -fy
             self.vx = max(0.0, self.vx + fx / self.MASS * dt)
             self.vy = 0.0
         else:
@@ -144,16 +151,54 @@ class Aircraft:
             self.vy += fy / self.MASS * dt
         self.x += self.vx * dt
         self.h += self.vy * dt
-        if self.h < 0:
-            if self.vy < -16 or self.pitch < math.radians(-15) or self.gear < 0.95:
-                self.crash_reason = ("You landed without the wheels down!" if self.gear < 0.95
-                                     else "That landing was too hard.")
-                self.crash_timer = 3.0
-                self.h = self.vx = self.vy = self.sep = 0.0
-                self.forces()
-                self.thrust = 0.0
-                return
-            self.h, self.vy = 0.0, 0.0
+        floor = self.floor()
+        if self.h < floor:
+            if not self.on_ground and self.vy < -0.5:
+                self.touch_down()
+                if self.crash_timer > 0:
+                    return
+            self.h, self.vy = floor, max(0.0, self.vy)
+
+    def parts(self):
+        """How far (pixels) each part reaches below the centre of the aircraft."""
+        c, n = math.cos(self.nose), math.sin(self.nose)
+
+        def below(X, Y, radius=0):
+            return (X * n - Y * c) * 45 + radius
+
+        reach = {"belly": max(below(-1, -0.66), below(1, -0.5)), "nose": below(-3.66, 0),
+                 "tail": below(3.9, 0.05), "top": max(below(3.75, 1.68), below(-0.5, 1.08))}
+        if self.gear > 0.95:
+            reach["wheels"] = max(below(-2.3, -0.9, 14), below(0.3, -0.9, 14))
+        return reach
+
+    def floor(self):
+        return (max(self.parts().values()) - 54) / 4
+
+    def touch_down(self):
+        reach = self.parts()
+        part = max(reach, key=reach.get)
+        angle = math.degrees(math.atan2(-self.vy, abs(self.vx)))
+        speed = math.hypot(self.vx, self.vy)
+        attitude = math.degrees(math.remainder(self.nose, math.tau))
+        limit = 10 if part == "wheels" else 4
+        if -self.vy <= limit and -10 < attitude < 18 and part not in ("top", "nose"):
+            self.on_ground = True
+            if self.req_aoa <= 3:                     # settle, do not bounce back up
+                self.nose, self.q = 0.0, 0.0
+            return
+        kind = "dive" if angle > 30 else "slide" if speed > 30 else "thud"
+        self.crash = (kind, speed, 1 if self.vx >= 0 else -1)
+        self.crash_reason = {"dive": "Flew into the ground nose first.",
+                             "slide": "Hit the runway at speed and broke up.",
+                             "thud": "Dropped too hard."}[kind]
+        if part == "belly" and kind != "dive":
+            self.crash_reason = "Hit the ground with the wheels up."
+        self.crash_timer = 3.5
+        self.h = self.floor()
+        self.vx = self.vy = self.sep = 0.0
+        self.forces()
+        self.thrust = 0.0
 
 
 # Air moving around the plane
@@ -221,7 +266,7 @@ class Renderer:
         self.font = pygame.font.Font(None, 20)
         self.bold = pygame.font.Font(None, 25)
         self.clock_t = 0.0
-        self.flow = Airflow()
+        self.flow, self.debris, self.age = Airflow(), None, 0.0
         folder = os.path.dirname(os.path.abspath(__file__))
         self.body, self.wheel, self.prop = (
             pygame.image.load(os.path.join(folder, name + ".png")).convert_alpha()
@@ -285,6 +330,48 @@ class Renderer:
             pts = [self.to_screen(centre + cmath.rect(r * (0.4 + j / 20), spin - side * j * 0.4),
                                   p.pitch) for j in range(13)]
             pygame.draw.lines(self.screen, (168, 50, 40), False, pts, 3)
+
+    def explosion(self, p, dt):
+        if p.crash_timer <= 0:
+            self.debris = None
+            return
+        kind, speed, way = p.crash
+        ground = VIEW_H / 2 + 54 + p.h * 4
+        size = max(0.5, min(2.0, speed / 80))
+        fire = [(255, 220, 90), (245, 140, 30), (200, 60, 30), (90, 85, 80)]
+        if self.debris is None:
+            self.debris, self.age = [], 0.0
+            for i in range(int(220 * size)):
+                if kind == "dive":                    # tall column thrown upwards
+                    v = (random.gauss(0, 80), -random.uniform(40, 420) * size)
+                    spot = (W / 2 + random.gauss(0, 12), ground)
+                elif kind == "slide":                 # wreckage carries on forwards
+                    v = (way * random.uniform(40, 650) * size, -random.uniform(0, 140))
+                    spot = (W / 2 + random.gauss(0, 30), ground - 8)
+                else:
+                    v = (random.gauss(0, 90), -random.uniform(0, 90))
+                    spot = (W / 2 + random.gauss(0, 40), ground)
+                color = random.choice(fire if kind != "thud" else [(150, 135, 110), (90, 85, 80)])
+                self.debris.append([*spot, *v, color, random.uniform(3, 11) * size])
+        self.age += dt
+        if kind == "dive":
+            pygame.draw.ellipse(self.screen, (60, 50, 40), (W / 2 - 70 * size, ground - 8, 140 * size, 22))
+            if self.age < 0.6:                        # shock wave
+                r = 40 + 600 * self.age
+                pygame.draw.circle(self.screen, (250, 180, 60), (W / 2, int(ground)), int(r), 4)
+        elif kind == "slide":
+            length = min(560, 500 * self.age * size)
+            pygame.draw.line(self.screen, (60, 50, 40), (W / 2, ground + 4), (W / 2 + way * length, ground + 4), 9)
+        for d in self.debris:
+            d[0] += d[2] * dt
+            d[1] += d[3] * dt
+            d[2] *= 1 - 1.4 * dt
+            d[3] += (-50 if d[4] == (90, 85, 80) else 260) * dt
+            if d[1] > ground:
+                d[1], d[3] = ground, 0
+            radius = d[5] * max(0.0, 1 - self.age / 3.5) * (1 + self.age)
+            if radius >= 1:
+                pygame.draw.circle(self.screen, d[4], (int(d[0]), int(d[1])), int(radius))
 
     def plane(self, p):
         for X in (-2.3, 0.3):                       # landing gear
@@ -353,18 +440,21 @@ class Renderer:
         self.screen.set_clip((0, 0, W, VIEW_H))
         self.background(p)
         self.airflow(p, dt)
-        self.plane(p)
-        self.eddies(p)
+        if p.crash_timer <= 0:
+            self.plane(p)
+            self.eddies(p)
+        self.explosion(p, dt)
         g = p.gamma
-        self.arrow(g + math.pi / 2, p.lift, (46, 112, 74), "Lift")
-        self.arrow(-math.pi / 2, p.weight, (94, 68, 128), "Weight")
-        self.arrow(p.pitch, p.thrust, (176, 106, 24), "Thrust")
-        self.arrow(g + math.pi, p.drag, RED, "Drag")
-        info = (f"Airspeed {p.V * KNOTS:.0f} kt    Altitude {p.h * FEET:,.0f} ft    "
+        if p.crash_timer <= 0:
+            self.arrow(g + math.pi / 2, p.lift, (46, 112, 74), "Lift")
+            self.arrow(-math.pi / 2, p.weight, (94, 68, 128), "Weight")
+            self.arrow(p.pitch, p.thrust, (176, 106, 24), "Thrust")
+            self.arrow(g + math.pi, p.drag, RED, "Drag")
+        info = (f"Airspeed {p.V * KNOTS:.0f} kt    Altitude {max(0.0, p.h - p.floor()) * FEET:,.0f} ft    "
                 f"Vertical speed {p.vy * FPM:+,.0f} ft/min    Pitch {math.degrees(p.pitch):+.0f}°")
         self.text(info, (W / 2, 20), self.bold, center=True)
         if p.crash_timer > 0:
-            self.text(p.crash_reason + " Starting again...", (W / 2, 70), self.bold, RED, True)
+            self.text(p.crash_reason + " Starting again...", (W - 370, 70), self.bold, RED, True)
         elif p.sep > 0.3:
             self.text("STALL: reduce angle of attack",
                       (W - 260, 60), self.bold, RED, True)
@@ -510,7 +600,7 @@ class Guide:
         for kt in range(80, 251, 5):
             q = 0.5 * 1.225 * (kt / KNOTS) ** 2 * 9.0
             para.append((kt, q * 0.027))
-            induced.append((kt, q * (9810 / q) ** 2 / (math.pi * 0.8 * 7)))
+            induced.append((kt, q * (9810 / q) ** 2 / (math.pi * 0.65 * 7)))
         total = [(a, b + c) for (a, b), (_, c) in zip(para, induced)]
         self.graph("airspeed (knots), level flight, wheels up", "drag (newtons)", (80, 250), (0, 2500),
                    [("parasite", CYAN, para), ("induced", (176, 106, 24), induced), ("total", RED, total)])
@@ -610,7 +700,7 @@ async def main():
                 if in_guide:
                     in_guide = not guide.click(e.pos)
                     continue
-                if gear_button.collidepoint(e.pos) and plane.h > 1:
+                if gear_button.collidepoint(e.pos) and not plane.on_ground:
                     plane.gear_down = not plane.gear_down
                 if brake_button.collidepoint(e.pos):
                     plane.brake_out = not plane.brake_out

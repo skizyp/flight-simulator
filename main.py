@@ -490,11 +490,11 @@ class Renderer:
         pygame.draw.circle(self.screen, (25, 26, 29), c, 66)
         pygame.draw.circle(self.screen, (120, 124, 130), c, 66, 3)
         u = (req - 3) / 17 if req >= 3 else (req - 3) / 13
-        knob = c + (0, -46 * math.copysign(abs(u) ** (1 / 1.5), u))
+        knob = c + (0, 46 * math.copysign(abs(u) ** (1 / 1.5), u))
         pygame.draw.line(self.screen, (170, 174, 180), c, knob, 10)
         pygame.draw.circle(self.screen, (12, 12, 12), knob, 23)
         pygame.draw.circle(self.screen, (200, 60, 50), knob + (0, -6), 7)
-        for words, y in (("UP", -53), ("DOWN", 53)):
+        for words, y in (("PUSH", -53), ("PULL", 53)):
             self.text(words, c + (38, y * 0.7), color=(190, 195, 200), center=True)
 
     def draw(self, p, sliders, dt):
@@ -553,19 +553,20 @@ class Renderer:
 PAGES = (
     ("Before you fly", "parts", "This is a light, single-engine aircraft with a mass of 1,000 kg. Before flying it, it helps to know what each part is for.\nThe wing carries the weight. The tail keeps the aircraft pointing steadily, and the hinged elevator on it raises or lowers the nose.\nThe propeller pulls the aircraft along. The wheels and the airbrake can be moved in flight. Both change how much the air holds you back."),
     ("Four forces", "forces", "Everything the aircraft does comes from four forces. Click an arrow to read about one.\nIn straight and level flight at a steady speed they cancel in pairs: lift equals weight, and thrust equals drag.\nCancelling does not mean stopping. It means nothing changes. When one force grows, the aircraft speeds up, slows down or curves until they balance again."),
-    ("How a wing lifts", "lift", "A wing meets the air at a small angle and leaves it moving slightly downwards. Pushing air down takes force, and the air pushes back up on the wing with the same force.\nYou can also measure it as pressure: lower on top, higher underneath. This is not a second source of lift. It is how the force reaches the wing.\nYou may hear that air over the top must meet the air underneath at the back edge. It does not have to. Air over the top actually arrives first."),
-    ("Angle of attack", "curve", "Angle of attack is the angle between the wing and the oncoming air. It is not the angle of the nose above the horizon.\nThe graph is calculated by this simulator. Lift rises steadily with angle of attack, reaches a peak near 15 to 16 degrees, then falls.\nSpeed matters too. Lift grows with the square of airspeed, so a slow aircraft needs a larger angle to carry the same weight."),
+    ("Newton's laws", "newton", "Isaac Newton published three laws of motion in 1687. An aircraft obeys all of them.\nFirst law: an object keeps a steady velocity unless a net force acts on it. In steady flight the four forces add up to zero.\nSecond law: acceleration equals net force divided by mass, a = F / m. This simulator uses it 120 times every second.\nThird law: every force has an equal and opposite partner. Wings and propellers push air one way and are pushed the other."),
+    ("How a wing lifts", "lift", "A wing meets the air at a small angle and leaves it moving slightly downwards. Pushing air down takes force. By Newton's third law, the air pushes back up on the wing just as hard.\nYou can also measure it as pressure: lower on top, higher underneath. This is not a second source of lift. It is how the force reaches the wing.\nYou may hear that air over the top must meet the air underneath at the back edge. It does not have to. Air over the top actually arrives first."),
+    ("Angle of attack", "curve", "Angle of attack is the angle between the wing and the oncoming air. It is not the angle of the nose above the horizon.\nThe graph is calculated by this simulator. Lift rises steadily with angle of attack, reaches a peak near 15 to 16 degrees, then falls. That fall, shaded red, is the stall.\nSpeed matters too. Lift grows with the square of airspeed, so a slow aircraft needs a larger angle to carry the same weight."),
     ("Drag", "drag", "Drag comes in two main kinds. Parasite drag is the cost of pushing a shape through the air. It grows with the square of speed.\nInduced drag is the price of making lift. It is largest when flying slowly, at a high angle of attack.\nAdd them together and there is a speed where total drag is smallest. Fly faster or slower than that and you need more thrust to stay level."),
-    ("The stall", "stall", "Air can only follow the curve of the wing up to a point. Past the critical angle it breaks away from the upper surface and churns.\nLift drops and drag rises sharply. A stall has nothing to do with the engine stopping.\nThis aircraft stalls at about 73 knots in level flight. Pull up hard and it can stall at a much higher speed, because the angle is what counts.\nTo recover: lower the nose first, then add power."),
-    ("Taking off", "takeoff", "Set full thrust. At first the elevator does almost nothing, because too little air is flowing over it.\nAt about 80 knots, push the joystick up to raise the nose. The wing meets the air at a bigger angle, lift exceeds weight and you leave the ground.\nOnce climbing, return the joystick to the middle and raise the wheels. Less drag means a better climb."),
+    ("The stall", "stall", "Air can only follow the curve of the wing up to a point. Past the critical angle it breaks away from the upper surface and churns.\nLift drops and drag rises sharply. A stall has nothing to do with the engine stopping.\nThis aircraft stalls at about 73 knots in level flight. Pull up hard and it can stall at a much higher speed, because the angle is what counts.\nTo recover: push the joystick up to lower the nose, then add power."),
+    ("Taking off", "takeoff", "Set full thrust. At first the elevator does almost nothing, because too little air is flowing over it.\nAt about 80 knots, pull the joystick down, towards you, to raise the nose. The wing meets the air at a bigger angle, lift exceeds weight and you leave the ground.\nOnce climbing, return the joystick to the middle and raise the wheels. Less drag means a better climb."),
     ("Wind and the runway", "wind", "The wing responds to airspeed, the speed of the air passing it. The runway only cares about your speed over the ground.\nFacing into a 20 knot wind, you already have 20 knots of airspeed while parked. You need only 60 knots over the ground to have 80 over the wing.\nLower ground speed means a shorter roll and gentler wear on the tyres. Landing into wind helps in the same way."),
-    ("Coming down", "landing", "To descend, reduce thrust. Drag is now greater than thrust, so the aircraft trades height for the energy it needs.\nThe airbrake multiplies drag by 1.9, letting you come down more steeply without building up speed.\nAfter touchdown, close the throttle and switch on the wheel brakes. Lower the wheels before you reach the ground. Keep the joystick in the middle or slightly up and the aircraft will soften the last few metres."),
+    ("Coming down", "landing", "To descend, reduce thrust. Drag is now greater than thrust, so the aircraft trades height for the energy it needs.\nThe airbrake multiplies drag by 1.9, letting you come down more steeply without building up speed.\nAfter touchdown, close the throttle and switch on the wheel brakes. Lower the wheels before you reach the ground. Keep the joystick in the middle or pulled slightly down and the aircraft will soften the last few metres."),
     ("What is simplified", "parts", "A model leaves things out. Knowing which is part of understanding it.\nThere is no wind, and the aircraft cannot roll or turn. Thrust does not fall as speed rises, as it would with a real propeller.\nThe airflow picture is a flat, idealised calculation, and the churning air in a stall is an illustration.\nThe flight helper that steadies the aircraft and softens landings does a job a pilot would normally do."),
 )
 FORCES = {
     "Lift": "Made mainly by the wing, at right angles to the oncoming air. It depends on air density, airspeed squared, wing area and the lift coefficient.",
-    "Weight": "Mass times gravity: 1,000 kg x 9.81 = 9,810 newtons. It points to the centre of the Earth whatever the aircraft is doing.",
-    "Thrust": "The propeller is a small rotating wing. It throws air backwards, and the air pushes the aircraft forwards.",
+    "Weight": "Newton's law of gravitation: the Earth pulls on every mass. Near the ground, mass times 9.81: 1,000 kg x 9.81 = 9,810 newtons. It points to the centre of the Earth whatever the aircraft is doing.",
+    "Thrust": "The propeller is a small rotating wing. It throws air backwards, and by Newton's third law the air pushes the aircraft forwards.",
     "Drag": "The air's resistance, pointing back along the flight path. Wheels and airbrake both add to it.",
 }
 ARROWS = {"Lift": (0, -170, (46, 112, 74)), "Weight": (0, 180, (94, 68, 128)),
@@ -653,6 +654,7 @@ class Guide:
             self.label(name, (box.x + 90 + i * 180, box.y - 22), color=color)
         self.label(xlabel, (box.centerx, box.bottom + 44))
         self.label(ylabel, (box.x, box.y - 46))
+        return at
 
     def curve_figure(self):
         test, pts = Aircraft(), []
@@ -660,8 +662,14 @@ class Guide:
             test.aoa, test.sep = a, smooth((a - 14) / 8)
             test.forces()
             pts.append((a, test.cl))
-        self.graph("angle of attack (degrees)", "lift coefficient CL", (0, 25), (0, 1.5),
-                   [("lift coefficient", CYAN, pts)])
+        peak = max(pts, key=lambda point: point[1])
+        left = 560 + peak[0] / 25 * 560
+        pygame.draw.rect(self.view.screen, (240, 213, 206), (left, 150, 1120 - left, 420))
+        at = self.graph("angle of attack (degrees)", "lift coefficient CL", (0, 25), (0, 1.5),
+                        [("lift coefficient", CYAN, pts)])
+        self.label("STALL starts at the peak", (770, 180), at(*peak), RED)
+        self.label("stalled: lift falls", (1025, 500), at(*pts[20]), RED)
+        self.label("more angle, more lift", (940, 440), at(*pts[8]), CYAN)
 
     def drag_figure(self):
         para, induced = [], []
@@ -670,8 +678,12 @@ class Guide:
             para.append((kt, q * 0.027))
             induced.append((kt, q * (9810 / q) ** 2 / (math.pi * 0.65 * 7)))
         total = [(a, b + c) for (a, b), (_, c) in zip(para, induced)]
-        self.graph("airspeed (knots), level flight, wheels up", "drag (newtons)", (80, 250), (0, 2500),
+        at = self.graph("airspeed (knots), level flight, wheels up", "drag (newtons)", (80, 250), (0, 2500),
                    [("parasite", CYAN, para), ("induced", (176, 106, 24), induced), ("total", RED, total)])
+        best = min(total, key=lambda point: point[1])
+        self.label("least total drag", (700, 250), at(*best), RED)
+        self.label("slow: induced drag high", (770, 500), at(*induced[2]), (176, 106, 24))
+        self.label("fast: parasite drag high", (900, 210), at(*para[-6]), CYAN)
 
     def plane_figure(self, kind, dt):
         v, d = self.view, self.demo
@@ -697,6 +709,21 @@ class Guide:
             self.curve_figure()
         elif kind == "drag":
             self.drag_figure()
+        elif kind == "newton":
+            rows = (("1st law: forces balanced, speed stays the same", None),
+                    ("2nd law: 4,500 N / 1,000 kg = 4.5 m/s² (before drag)", "go"),
+                    ("3rd law: propeller pushes air back, air pushes plane forward", "pair"))
+            for i, (caption, mode) in enumerate(rows):
+                y = 200 + i * 150
+                v.text(caption, (540, y - 70), v.bold)
+                v.screen.blit(pygame.transform.rotozoom(v.body, 0, 0.5), (720, y - 50))
+                if mode is None:
+                    self.arrow((720, y + 10), (620, y + 10), RED)
+                    self.arrow((930, y + 10), (1030, y + 10), (176, 106, 24))
+                else:
+                    self.arrow((930, y + 10), (1100, y + 10), (176, 106, 24), 7)
+                if mode == "pair":
+                    self.arrow((720, y + 10), (550, y + 10), CYAN, 7)
         elif kind == "wind":
             for i, (name, ground, wind) in enumerate((("Into a 20 kt wind", 60, 20), ("Still air", 80, 0),
                                                       ("20 kt wind from behind", 100, -20))):
@@ -788,7 +815,7 @@ async def main():
             r = sliders[active]
             frac = max(0.0, min(1.0, (r.bottom - pygame.mouse.get_pos()[1]) / r.h))
             if active == 0:
-                u = max(-1.0, min(1.0, (r.centery - pygame.mouse.get_pos()[1]) / 46))
+                u = max(-1.0, min(1.0, (pygame.mouse.get_pos()[1] - r.centery) / 46))
                 if abs(u) < 0.15:
                     u = 0.0
                 u = math.copysign(abs(u) ** 1.5, u)

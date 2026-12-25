@@ -69,6 +69,7 @@ class Aircraft:
         self.crash_timer, self.on_ground, self.crash = 0.0, True, None
         self.gear_down, self.gear, self.crash_reason = True, 1.0, ""
         self.brake_out, self.brake = False, 0.0
+        self.wheel_brake = False
         self.forces()
 
     def forces(self):
@@ -142,7 +143,7 @@ class Aircraft:
         self.on_ground = self.h <= self.floor() + 0.05 and fy <= 0
         if self.on_ground:
             if self.vx > 0:
-                grip = 0.25 if self.throttle < 0.05 else 0.03
+                grip = 0.5 if self.wheel_brake else 0.025
                 fx -= (0.6 if self.gear < 0.95 else grip) * -fy
             self.vx = max(0.0, self.vx + fx / self.MASS * dt)
             self.vy = 0.0
@@ -188,13 +189,13 @@ class Aircraft:
                 self.nose, self.q = 0.0, 0.0
             return
         kind = "dive" if angle > 30 else "slide" if speed > 30 else "thud"
-        self.crash = (kind, speed, 1 if self.vx >= 0 else -1)
+        self.crash = (kind, speed, 1 if self.vx >= 0 else -1, self.vx, self.vy, self.nose)
         self.crash_reason = {"dive": "Flew into the ground nose first.",
                              "slide": "Hit the runway at speed and broke up.",
                              "thud": "Dropped too hard."}[kind]
         if part == "belly" and kind != "dive":
             self.crash_reason = "Hit the ground with the wheels up."
-        self.crash_timer = 3.5
+        self.crash_timer = 4.5
         self.h = self.floor()
         self.vx = self.vy = self.sep = 0.0
         self.forces()
@@ -335,13 +336,14 @@ class Renderer:
         if p.crash_timer <= 0:
             self.debris = None
             return
-        kind, speed, way = p.crash
+        kind, speed, way, vx, vy, nose = p.crash
         ground = VIEW_H / 2 + 54 + p.h * 4
         size = max(0.5, min(2.0, speed / 80))
         fire = [(255, 220, 90), (245, 140, 30), (200, 60, 30), (90, 85, 80)]
         if self.debris is None:
             self.debris, self.age = [], 0.0
-            for i in range(int(220 * size)):
+            self.pieces = self.break_up(kind, way, vx, vy, nose, ground)
+            for i in range(int(90 * size)):
                 if kind == "dive":                    # tall column thrown upwards
                     v = (random.gauss(0, 80), -random.uniform(40, 420) * size)
                     spot = (W / 2 + random.gauss(0, 12), ground)
@@ -362,6 +364,26 @@ class Renderer:
         elif kind == "slide":
             length = min(560, 500 * self.age * size)
             pygame.draw.line(self.screen, (60, 50, 40), (W / 2, ground + 4), (W / 2 + way * length, ground + 4), 9)
+        for part in self.pieces:                      # gravity, bounce, friction
+            image, pos, vel = part[0], part[1], part[2]
+            vel.y += 500 * dt
+            pos += vel * dt
+            part[3] += part[4] * dt
+            turned = pygame.transform.rotozoom(image, part[3], 1)
+            low = pos.y + min(image.get_size()) * 0.35
+            if low > ground:
+                pos.y -= low - ground
+                if vel.y > 60:                        # bounce and lose energy
+                    vel.y *= -0.3
+                    vel.x *= 0.75
+                    part[4] *= 0.6
+                else:
+                    vel.y = 0
+                    vel.x -= math.copysign(min(abs(vel.x), 260 * dt), vel.x)
+                    part[4] *= max(0.0, 1 - 6 * dt)
+            self.screen.blit(turned, turned.get_rect(center=pos))
+            if self.age < 2.5 and random.random() < 4 * dt:      # burning wreckage
+                self.debris.append([pos.x, pos.y, random.gauss(0, 15), -40, (90, 85, 80), 4])
         for d in self.debris:
             d[0] += d[2] * dt
             d[1] += d[3] * dt
@@ -372,6 +394,24 @@ class Renderer:
             radius = d[5] * max(0.0, 1 - self.age / 3.5) * (1 + self.age)
             if radius >= 1:
                 pygame.draw.circle(self.screen, d[4], (int(d[0]), int(d[1])), int(radius))
+
+    def break_up(self, kind, way, vx, vy, nose, ground):
+        """Cut the aircraft into pieces. Each starts with the impact velocity."""
+        pieces = []
+        cuts = [self.body.subsurface((x, 0, w, 240)).copy() for x, w in ((0, 130), (130, 80), (210, 90), (300, 120))]
+        cuts = [c.subsurface(c.get_bounding_rect()).copy() for c in cuts]
+        offsets = [-145, -40, 45, 135]                # where each sat, pixels forward
+        for image, along in zip(cuts + [self.wheel, self.wheel, self.prop], offsets + [-15, 100, 162]):
+            pos = pygame.Vector2(W / 2 + math.cos(nose) * along, min(ground - 20, ground - 40 - math.sin(nose) * along))
+            if kind == "dive":                        # stops dead, pieces thrown sideways
+                vel = pygame.Vector2(vx * 2 + random.gauss(0, abs(vy) * 1.6), -random.uniform(0.3, 1.0) * abs(vy) * 3)
+            elif kind == "slide":                     # momentum carries them along
+                vel = pygame.Vector2(vx * 4 * random.uniform(0.4, 1.0), -abs(vy) * 4 - random.uniform(30, 220))
+            else:
+                vel = pygame.Vector2(vx * 4 + random.gauss(0, 50), -random.uniform(40, 140))
+            spin = random.uniform(-400, 400) if kind != "thud" else random.uniform(-90, 90)
+            pieces.append([image, pos, vel, math.degrees(nose), spin])
+        return pieces
 
     def plane(self, p):
         for X in (-2.3, 0.3):                       # landing gear
@@ -415,25 +455,47 @@ class Renderer:
                 (end[0] + uy * head * .7, end[1] - ux * head * .7)])
         self.tag(f"{name} {force * LB:,.0f} lb", (end[0] + ux * 75, end[1] + uy * 30), color)
 
-    def slider(self, rect, frac, label):
-        self.text(label, (rect.x, rect.y - 30), self.bold)
-        pygame.draw.rect(self.screen, DIM, rect, border_radius=6)
-        x = rect.x + frac * rect.w
-        pygame.draw.rect(self.screen, CYAN, (rect.x, rect.y, x - rect.x, rect.h), border_radius=6)
-        pygame.draw.circle(self.screen, CYAN, (x, rect.centery), 14)
+    def gauge(self, x, title, value, lo, hi, step, digits, red=None, bug=None, scale=1):
+        centre = pygame.Vector2(x, 672)
 
-    def joystick(self, rect, req):
-        self.text(f"Commanded AoA: {req:+.1f}°", (340, 640), self.bold)
-        cx, cy = rect.center
-        pygame.draw.circle(self.screen, DIM, (cx, cy), rect.w // 2)
-        pygame.draw.circle(self.screen, INK, (cx, cy), rect.w // 2, 3)
+        def aim(v):
+            a = math.radians(135 + 270 * (max(lo, min(hi, v)) - lo) / (hi - lo))
+            return pygame.Vector2(math.cos(a), math.sin(a))
+
+        pygame.draw.circle(self.screen, (120, 124, 130), centre, 68)
+        pygame.draw.circle(self.screen, (14, 15, 17), centre, 63)
+        for i in range(int((hi - lo) / step) + 1):
+            mark = lo + i * step
+            color = (235, 70, 60) if red is not None and mark >= red else (230, 232, 235)
+            pygame.draw.line(self.screen, color, centre + aim(mark) * 53, centre + aim(mark) * 62, 2)
+            self.text(f"{mark / scale:g}", centre + aim(mark) * 42, color=color, center=True)
+        if bug is not None:                           # what the stick is asking for
+            pygame.draw.line(self.screen, (255, 80, 220), centre + aim(bug) * 46, centre + aim(bug) * 66, 5)
+        pygame.draw.line(self.screen, WHITE, centre, centre + aim(value) * 55, 4)
+        pygame.draw.circle(self.screen, (120, 124, 130), centre, 6)
+        self.text(title, (x, 715), color=(190, 195, 200), center=True)
+        self.text(digits, (x, 748), color=WHITE, center=True)
+
+    def throttle_lever(self, rect, amount, thrust):
+        self.text("THROTTLE", (rect.centerx, 614), color=WHITE, center=True)
+        pygame.draw.rect(self.screen, (10, 10, 12), rect, border_radius=6)
+        y = rect.bottom - amount * rect.h
+        pygame.draw.line(self.screen, (150, 154, 160), (rect.centerx, rect.bottom), (rect.centerx, y), 6)
+        pygame.draw.rect(self.screen, (15, 15, 15), (rect.centerx - 30, y - 9, 60, 18), border_radius=6)
+        pygame.draw.rect(self.screen, (200, 200, 205), (rect.centerx - 30, y - 9, 60, 18), 2, border_radius=6)
+        self.text(f"{amount:.0%}  {thrust * LB:,.0f} lb", (rect.centerx, 750), color=WHITE, center=True)
+
+    def stick(self, rect, req):
+        c = pygame.Vector2(rect.center)
+        pygame.draw.circle(self.screen, (25, 26, 29), c, 66)
+        pygame.draw.circle(self.screen, (120, 124, 130), c, 66, 3)
         u = (req - 3) / 17 if req >= 3 else (req - 3) / 13
-        y = cy - 46 * math.copysign(abs(u) ** (1 / 1.5), u)
-        pygame.draw.line(self.screen, INK, (cx, cy), (cx, y), 8)
-        pygame.draw.circle(self.screen, CYAN, (cx, y), 22)
-        pygame.draw.circle(self.screen, INK, (cx, y), 22, 3)
-        self.text("PITCH UP", (cx + 75, cy - 50), self.bold)
-        self.text("PITCH DOWN", (cx + 75, cy + 30), self.bold)
+        knob = c + (0, -46 * math.copysign(abs(u) ** (1 / 1.5), u))
+        pygame.draw.line(self.screen, (170, 174, 180), c, knob, 10)
+        pygame.draw.circle(self.screen, (12, 12, 12), knob, 23)
+        pygame.draw.circle(self.screen, (200, 60, 50), knob + (0, -6), 7)
+        for words, y in (("UP", -53), ("DOWN", 53)):
+            self.text(words, c + (38, y * 0.7), color=(190, 195, 200), center=True)
 
     def draw(self, p, sliders, dt):
         self.clock_t += dt * p.V / 50 * 3
@@ -450,9 +512,6 @@ class Renderer:
             self.arrow(-math.pi / 2, p.weight, (94, 68, 128), "Weight")
             self.arrow(p.pitch, p.thrust, (176, 106, 24), "Thrust")
             self.arrow(g + math.pi, p.drag, RED, "Drag")
-        info = (f"Airspeed {p.V * KNOTS:.0f} kt    Altitude {max(0.0, p.h - p.floor()) * FEET:,.0f} ft    "
-                f"Vertical speed {p.vy * FPM:+,.0f} ft/min    Pitch {math.degrees(p.pitch):+.0f}°")
-        self.text(info, (W / 2, 20), self.bold, center=True)
         if p.crash_timer > 0:
             self.text(p.crash_reason + " Starting again...", (W - 370, 70), self.bold, RED, True)
         elif p.sep > 0.3:
@@ -479,12 +538,16 @@ class Renderer:
         if not p.gear_down and p.h < 150 and p.vy < -1:
             self.text("GEAR IS UP: lower it to land", (W - 260, 120), self.bold, RED, True)
         self.screen.set_clip(None)
-        pygame.draw.rect(self.screen, PANEL, (0, VIEW_H, W, H - VIEW_H))
-        aoa_bar, thr_bar = sliders
-        self.joystick(aoa_bar, p.req_aoa)
-        self.text(f"Actual AoA: {p.aoa:+.1f}°   Critical: ~16°", (340, 680), self.bold)
-        pygame.draw.line(self.screen, DIM, (0, VIEW_H), (W, VIEW_H), 4)
-        self.slider(thr_bar, p.throttle, f"Engine thrust: {p.thrust * LB:,.0f} lb ({p.throttle:.0%})")
+        pygame.draw.rect(self.screen, (52, 56, 62), (0, VIEW_H, W, H - VIEW_H))
+        pygame.draw.rect(self.screen, (25, 26, 29), (0, VIEW_H, W, 5))
+        stick_box, lever = sliders
+        self.stick(stick_box, p.req_aoa)
+        self.gauge(265, "IAS", p.V * KNOTS, 0, 300, 50, f"{p.V * KNOTS:.0f} kt", red=VNE)
+        self.gauge(410, "AOA", p.aoa, -10, 25, 5, f"{p.aoa:+.1f}°", red=16, bug=p.req_aoa)
+        height = max(0.0, p.h - p.floor()) * FEET
+        self.gauge(555, "ALT", height, 0, 5000, 1000, f"{height:,.0f} ft", scale=1000)
+        self.gauge(700, "V/S", p.vy * FPM, -4000, 4000, 2000, f"{p.vy * FPM:+,.0f}", scale=1000)
+        self.throttle_lever(lever, p.throttle, p.thrust)
 
 
 PAGES = (
@@ -496,7 +559,7 @@ PAGES = (
     ("The stall", "stall", "Air can only follow the curve of the wing up to a point. Past the critical angle it breaks away from the upper surface and churns.\nLift drops and drag rises sharply. A stall has nothing to do with the engine stopping.\nThis aircraft stalls at about 73 knots in level flight. Pull up hard and it can stall at a much higher speed, because the angle is what counts.\nTo recover: lower the nose first, then add power."),
     ("Taking off", "takeoff", "Set full thrust. At first the elevator does almost nothing, because too little air is flowing over it.\nAt about 80 knots, push the joystick up to raise the nose. The wing meets the air at a bigger angle, lift exceeds weight and you leave the ground.\nOnce climbing, return the joystick to the middle and raise the wheels. Less drag means a better climb."),
     ("Wind and the runway", "wind", "The wing responds to airspeed, the speed of the air passing it. The runway only cares about your speed over the ground.\nFacing into a 20 knot wind, you already have 20 knots of airspeed while parked. You need only 60 knots over the ground to have 80 over the wing.\nLower ground speed means a shorter roll and gentler wear on the tyres. Landing into wind helps in the same way."),
-    ("Coming down", "landing", "To descend, reduce thrust. Drag is now greater than thrust, so the aircraft trades height for the energy it needs.\nThe airbrake multiplies drag by 1.9, letting you come down more steeply without building up speed.\nLower the wheels before you reach the ground. Keep the joystick in the middle or slightly up and the aircraft will soften the last few metres."),
+    ("Coming down", "landing", "To descend, reduce thrust. Drag is now greater than thrust, so the aircraft trades height for the energy it needs.\nThe airbrake multiplies drag by 1.9, letting you come down more steeply without building up speed.\nAfter touchdown, close the throttle and switch on the wheel brakes. Lower the wheels before you reach the ground. Keep the joystick in the middle or slightly up and the aircraft will soften the last few metres."),
     ("What is simplified", "parts", "A model leaves things out. Knowing which is part of understanding it.\nThere is no wind, and the aircraft cannot roll or turn. Thrust does not fall as speed rises, as it would with a real propeller.\nThe airflow picture is a flat, idealised calculation, and the churning air in a stall is an illustration.\nThe flight helper that steadies the aircraft and softens landings does a job a pilot would normally do."),
 )
 FORCES = {
@@ -538,9 +601,14 @@ class Guide:
         return False
 
     def button(self, rect, label, color):
-        pygame.draw.rect(self.view.screen, color, rect, border_radius=3)
-        pygame.draw.rect(self.view.screen, INK, rect, 1, border_radius=3)
-        self.view.text(label, rect.center, self.view.bold, center=True)
+        screen = self.view.screen
+        hover = rect.collidepoint(pygame.mouse.get_pos())
+        pygame.draw.rect(screen, (20, 21, 24), rect, border_radius=6)
+        face = rect.inflate(-6, -6)
+        pygame.draw.rect(screen, (90, 95, 104) if hover else (70, 74, 82), face, border_radius=4)
+        lamp = (90, 95, 100) if color == WHITE else color
+        pygame.draw.rect(screen, lamp, (face.x + 7, face.y + 7, 8, face.h - 14))
+        self.view.text(label.upper(), face.center, self.view.bold, WHITE, center=True)
 
     def arrow(self, start, end, color, width=4):
         a, b = pygame.Vector2(start), pygame.Vector2(end)
@@ -667,11 +735,13 @@ class Guide:
             self.label("airbrake out", (990, 260), FIG + (-55, -45), RED)
         elif kind == "stall":
             self.label("air has separated", (700, 220), FIG + (-60, -40), RED)
-        v.text(title, (50, 40), self.title_font)
+        pygame.draw.rect(v.screen, (28, 40, 62), (0, 0, W, 24))
+        v.text(f"PILOT'S HANDBOOK   SECTION {self.page + 1}", (50, 5), color=WHITE)
+        v.text(title.upper(), (50, 44), self.title_font, (28, 40, 62))
         pygame.draw.line(v.screen, INK, (50, 88), (440, 88), 2)
         self.paragraphs(words, 112)
         v.text(f"{self.page + 1} of {len(PAGES)}", (50, 712), self.body)
-        self.button(self.START, "Go to simulator", WHITE)
+        self.button(self.START, "To cockpit", WHITE)
         if self.page:
             self.button(self.BACK, "Back", WHITE)
         self.button(self.NEXT, "Start flying" if self.page == len(PAGES) - 1 else "Next", WHITE)
@@ -684,10 +754,11 @@ async def main():
     screen = pygame.display.set_mode((W, H), 0 if sys.platform == "emscripten" else pygame.SCALED | pygame.RESIZABLE)
     pygame.display.set_caption("THE PRINCIPLES OF FLIGHT")
     plane, view, clock = Aircraft(), Renderer(screen), pygame.time.Clock()
-    sliders = [pygame.Rect(52, 612, 136, 136), pygame.Rect(780, 715, 240, 12)]
+    sliders = [pygame.Rect(30, 612, 136, 136), pygame.Rect(842, 630, 16, 104)]
     active, accumulator = None, 0.0
-    gear_button = pygame.Rect(1062, 698, 128, 46)
-    brake_button = pygame.Rect(1062, 642, 128, 46)
+    gear_button = pygame.Rect(960, 708, 210, 46)
+    brake_button = pygame.Rect(960, 659, 210, 46)
+    wheel_button = pygame.Rect(960, 610, 210, 46)
     guide, in_guide = Guide(view), True
     guide_button = pygame.Rect(W - 130, 40, 110, 38)
     while True:
@@ -704,6 +775,8 @@ async def main():
                     plane.gear_down = not plane.gear_down
                 if brake_button.collidepoint(e.pos):
                     plane.brake_out = not plane.brake_out
+                if wheel_button.collidepoint(e.pos):
+                    plane.wheel_brake = not plane.wheel_brake
                 if guide_button.collidepoint(e.pos):
                     in_guide, active = True, None
                     continue
@@ -713,7 +786,7 @@ async def main():
                 active = None
         if active is not None:
             r = sliders[active]
-            frac = max(0.0, min(1.0, (pygame.mouse.get_pos()[0] - r.x) / r.w))
+            frac = max(0.0, min(1.0, (r.bottom - pygame.mouse.get_pos()[1]) / r.h))
             if active == 0:
                 u = max(-1.0, min(1.0, (r.centery - pygame.mouse.get_pos()[1]) / 46))
                 if abs(u) < 0.15:
@@ -733,10 +806,12 @@ async def main():
             accumulator -= DT
         alarms.update(plane, frame)
         view.draw(plane, sliders, frame)
-        guide.button(guide_button, "Guide", WHITE)
-        guide.button(brake_button, "Brake OUT" if plane.brake_out else "Brake IN",
-                     (232, 214, 160) if plane.brake_out else WHITE)
-        guide.button(gear_button, "Gear DOWN" if plane.gear_down else "Gear UP",
+        guide.button(guide_button, "Handbook", WHITE)
+        guide.button(wheel_button, "Wheel brakes " + ("ON" if plane.wheel_brake else "off"),
+                     (235, 80, 60) if plane.wheel_brake else WHITE)
+        guide.button(brake_button, "Airbrake " + ("OUT" if plane.brake_out else "in"),
+                     (240, 180, 50) if plane.brake_out else WHITE)
+        guide.button(gear_button, "Gear " + ("DOWN" if plane.gear_down else "UP"),
                      WHITE if plane.gear_down else (232, 214, 160))
         pygame.display.flip()
         await asyncio.sleep(0)

@@ -1,848 +1,199 @@
-# Flight simulator for kids. Run: python main.py
-import asyncio, cmath, math, os, random, sys
-from types import SimpleNamespace
-import pygame
-
-W, H, VIEW_H = 1200, 760, 600
-DT = 1 / 120
-
-
-KNOTS, FEET, FPM, LB = 1.94384, 3.28084, 196.850, 0.224809
-
-
-def smooth(t):
-    t = max(0.0, min(1.0, t))
-    return t * t * (3 - 2 * t)
-
-
-VNE = 250
-
-
-class Warnings:
-    NAMES = ("stall", "overspeed", "sink_rate", "altitude")
-
-    def __init__(self):
-        self.sounds, self.wait, self.last_h = {}, 0.0, 0.0
-        if not pygame.mixer.get_init():
-            return
-        folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sounds")
-        for name in self.NAMES:
-            for ext in (".wav", ".ogg", ".mp3"):
-                path = os.path.join(folder, name + ext)
-                if os.path.exists(path):
-                    self.sounds[name] = pygame.mixer.Sound(path)
-                    break
-
-    def update(self, p, dt):
-        self.wait -= dt
-        ft, last, self.last_h = p.h * FEET, self.last_h, p.h * FEET
-        flying = p.h > 1 and p.crash_timer <= 0
-        name = None
-        if flying and p.sep > 0.2:
-            name = "stall"
-        elif flying and p.V * KNOTS > VNE:
-            name = "overspeed"
-        elif flying and ft < 500 and p.vy * FPM < -3000:
-            name = "sink_rate"
-        elif flying and last > 500 >= ft:
-            name, self.wait = "altitude", 0.0
-        if name and self.wait <= 0 and name in self.sounds:
-            self.sounds[name].play()
-            self.wait = 2.0
-
-
-# Flight physics
-class Aircraft:
-    MASS, G, AREA, ASPECT = 1000.0, 9.81, 9.0, 7.0
-    MAX_THRUST = 4500.0
-    MAX_RATE = 25.0
-
-    def __init__(self):
-        self.reset()
-
-    def reset(self):
-        self.req_aoa, self.throttle = 3.0, 0.0
-        self.x, self.h = 0.0, 0.0
-        self.vx, self.vy = 0.0, 0.0
-        self.aoa, self.sep = 0.0, 0.0
-        self.nose, self.q = 0.0, 0.0
-        self.crash_timer, self.on_ground, self.crash = 0.0, True, None
-        self.gear_down, self.gear, self.crash_reason = True, 1.0, ""
-        self.brake_out, self.brake = False, 0.0
-        self.wheel_brake = False
-        self.forces()
-
-    def forces(self):
-        a = math.radians(self.aoa)
-        self.V = math.hypot(self.vx, self.vy)
-        self.gamma = math.atan2(self.vy, self.vx) if self.V > 0.5 else 0.0
-        self.rho = 1.225 * (1 - 2.25577e-5 * self.h) ** 4.2559
-        cl_att = 0.02 + 0.085 * self.aoa
-        cd_att = 0.027 + cl_att ** 2 / (math.pi * 0.65 * self.ASPECT)
-        cd_att += 0.0004 * max(0, abs(self.aoa) - 6) ** 2 + 0.00008 * (self.req_aoa - 3) ** 2
-        cl_st = math.sin(2 * a)
-        cd_st = 0.18 + 2 * math.sin(a) ** 2
-        s = self.sep
-        self.cl = (1 - s) * cl_att + s * cl_st
-        self.cd = (1 - s) * cd_att + s * cd_st + 0.015 * self.gear   # wheels add drag
-        self.cd *= 1 + 0.9 * self.brake          # airbrake: drag x 1.9
-        q = 0.5 * self.rho * self.V ** 2
-        # lift and drag formulas
-        self.lift = q * self.AREA * self.cl
-        self.drag = q * self.AREA * self.cd
-        self.weight = self.MASS * self.G
-        self.thrust = self.throttle * self.MAX_THRUST
-        self.pitch = self.nose
-
-    def step(self, dt):
-        if self.crash_timer > 0:
-            self.crash_timer -= dt
-            if self.crash_timer <= 0:
-                self.reset()
-            return
-        limit = math.radians(self.MAX_RATE)
-        move = dt / 2                               # gear takes 2 seconds
-        self.gear += max(-move, min(move, self.gear_down - self.gear))
-        self.brake += max(-dt, min(dt, self.brake_out - self.brake))
-        target = self.req_aoa
-        if self.req_aoa == 3.0 and self.h > 0 and self.V > 15:
-            steady = math.asin(max(-0.5, min(0.5, (self.thrust - self.drag) / self.weight)))
-            nudge = 0.4 * math.degrees(self.gamma - steady)
-            target -= max(-4.0, min(4.0, nudge))
-            target = min(target, max(self.req_aoa, 13.0))
-        # nose turns slowly towards the joystick angle
-        height = self.h - self.floor()
-        if (not self.on_ground and height < 60 and self.vy < 0 and self.gear > 0.95
-                and self.req_aoa >= 3 and self.throttle < 0.6 and self.V > 25):
-            wanted_sink = -max(1.5, height * 0.15)
-            load = 1 + max(-0.2, min(0.6, (wanted_sink - self.vy) * 0.25))
-            cl = load * self.weight / (0.5 * self.rho * self.V ** 2 * self.AREA)
-            target = max(-2.0, min(12.0, (cl - 0.02) / 0.085))
-        speed = math.hypot(self.vx, self.vy)
-        if self.on_ground:
-            # On its wheels the nose only lifts if you pull up with enough airflow
-            pull = max(0.0, self.req_aoa - 3)
-            wanted = min(13.0, 3 + pull) * smooth((speed - 22) / 12) if pull else 0.0
-            turn = 8.0 * (math.radians(wanted) - self.nose)
-        else:
-            turn = 8.0 * math.radians(target - self.aoa) * max(0.15, min(1.0, (speed / 35) ** 2))
-        self.q += (turn - 4.5 * self.q) * dt
-        self.q = max(-limit, min(limit, self.q))
-        self.nose += self.q * dt
-        if self.on_ground and self.nose < 0:          # the nose wheel holds the front up
-            self.nose, self.q = 0.0, 0.0
-        flight_path = math.atan2(self.vy, self.vx) if math.hypot(self.vx, self.vy) > 0.5 else 0.0
-        self.aoa = math.degrees(math.remainder(self.nose - flight_path, math.tau))
-        target = smooth((self.aoa - 14) / 8) if self.aoa > 0 else smooth((-self.aoa - 11) / 7)
-        self.sep += (target - self.sep) * dt / 0.3
-        self.forces()
-        cg, sg = math.cos(self.gamma), math.sin(self.gamma)
-        fx = self.thrust * math.cos(self.pitch) - self.drag * cg - self.lift * sg
-        fy = (self.thrust * math.sin(self.pitch) - self.drag * sg
-              + self.lift * cg - self.weight)
-        self.on_ground = self.h <= self.floor() + 0.05 and fy <= 0
-        if self.on_ground:
-            if self.vx > 0:
-                grip = 0.5 if self.wheel_brake else 0.025
-                fx -= (0.6 if self.gear < 0.95 else grip) * -fy
-            self.vx = max(0.0, self.vx + fx / self.MASS * dt)
-            self.vy = 0.0
-        else:
-            self.vx += fx / self.MASS * dt
-            self.vy += fy / self.MASS * dt
-        self.x += self.vx * dt
-        self.h += self.vy * dt
-        floor = self.floor()
-        if self.h < floor:
-            if not self.on_ground and self.vy < -0.5:
-                self.touch_down()
-                if self.crash_timer > 0:
-                    return
-            self.h, self.vy = floor, max(0.0, self.vy)
-
-    def parts(self):
-        """How far (pixels) each part reaches below the centre of the aircraft."""
-        c, n = math.cos(self.nose), math.sin(self.nose)
-
-        def below(X, Y, radius=0):
-            return (X * n - Y * c) * 45 + radius
-
-        reach = {"belly": max(below(-1, -0.66), below(1, -0.5)), "nose": below(-3.66, 0),
-                 "tail": below(3.9, 0.05), "top": max(below(3.75, 1.68), below(-0.5, 1.08))}
-        if self.gear > 0.95:
-            reach["wheels"] = max(below(-2.3, -0.9, 14), below(0.3, -0.9, 14))
-        return reach
-
-    def floor(self):
-        return (max(self.parts().values()) - 54) / 4
-
-    def touch_down(self):
-        reach = self.parts()
-        part = max(reach, key=reach.get)
-        angle = math.degrees(math.atan2(-self.vy, abs(self.vx)))
-        speed = math.hypot(self.vx, self.vy)
-        attitude = math.degrees(math.remainder(self.nose, math.tau))
-        limit = 10 if part == "wheels" else 4
-        if -self.vy <= limit and -10 < attitude < 18 and part not in ("top", "nose"):
-            self.on_ground = True
-            if self.req_aoa <= 3:                     # settle, do not bounce back up
-                self.nose, self.q = 0.0, 0.0
-            return
-        kind = "dive" if angle > 30 else "slide" if speed > 30 else "thud"
-        self.crash = (kind, speed, 1 if self.vx >= 0 else -1, self.vx, self.vy, self.nose)
-        self.crash_reason = {"dive": "Flew into the ground nose first.",
-                             "slide": "Hit the runway at speed and broke up.",
-                             "thud": "Dropped too hard."}[kind]
-        if part == "belly" and kind != "dive":
-            self.crash_reason = "Hit the ground with the wheels up."
-        self.crash_timer = 4.5
-        self.h = self.floor()
-        self.vx = self.vy = self.sep = 0.0
-        self.forces()
-        self.thrust = 0.0
-
-
-# Air moving around the plane
-class Airflow:
-    MU = complex(-0.08, 0.05)
-    R = abs(1 - MU)
-
-    def __init__(self):
-        self.air = []
-
-    def velocity(self, z, a, circ):
-        root = cmath.sqrt(z - 2) * cmath.sqrt(z + 2)
-        zeta = max((z + root) / 2, (z - root) / 2, key=lambda q: abs(q - self.MU))
-        d = zeta - self.MU
-        w = (cmath.exp(-1j * a) - self.R ** 2 * cmath.exp(1j * a) / d ** 2
-             + 1j * circ / (math.tau * d))
-        jac = 1 - 1 / zeta ** 2
-        v = (w / (jac if abs(jac) > 0.12 else 0.12)).conjugate()
-        for pos, strength in ((-3.0, 1.1), (3.2, -1.1)):
-            r = z - pos
-            v += strength / math.tau * r / max(abs(r) ** 2, 0.15)
-        return v / max(1.0, abs(v) / 2.5)
-
-    def shear_height(self, X, aoa, sep):
-        start = 2.0 - 3.6 * sep
-        if sep < 0.05 or not start < X < 9:
-            return 0.0
-        return 0.25 + (X - start) * sep * math.tan(math.radians(min(abs(aoa), 40))) * 0.9
-
-    def step(self, p, dt, level):
-        d = -cmath.exp(1j * p.gamma)
-        turn = cmath.exp(1j * p.pitch)
-        a = math.radians(p.aoa)
-        circ, side, free = 2.0 * p.cl, 1 if p.aoa >= 0 else -1, cmath.exp(1j * a)
-        if not self.air:
-            self.air = [[complex(random.uniform(-14, 14), random.uniform(-7, 7))] for _ in range(350)]
-        move = p.V * 0.12 * dt
-        for trail in self.air:
-            w = trail[-1]
-            for _ in range(2):
-                v = d
-                near = smooth((8 - abs(w)) / 5)
-                if near:
-                    z = (-w / turn).conjugate()
-                    top = self.shear_height(z.real, p.aoa, p.sep)
-                    if top and -0.1 < z.imag * side < top:
-                        v = 0.3 * d + complex(random.gauss(0, 1), random.gauss(0, 1))
-                    else:
-                        v -= near * turn * (self.velocity(z, a, circ) - free).conjugate()
-                w += v * move / 2
-            trail.append(w)
-            del trail[:-18]
-            if abs(w.real) > 14:
-                trail[:] = [complex(w.real - math.copysign(28, w.real), random.uniform(-7.5, 7.5))]
-            elif abs(w.imag) > 7.5:
-                trail[:] = [complex(random.uniform(-14, 14), w.imag - math.copysign(15, w.imag))]
-
-
-INK, WHITE, RED = (36, 40, 50), (251, 249, 244), (168, 50, 40)
-CYAN, DIM, PANEL = (38, 84, 124), (196, 188, 170), (239, 234, 222)
-# Drawing
-class Renderer:
-    def __init__(self, screen):
-        self.screen = screen
-        self.font = pygame.font.Font(None, 20)
-        self.bold = pygame.font.Font(None, 25)
-        self.clock_t = 0.0
-        self.flow, self.debris, self.age = Airflow(), None, 0.0
-        folder = os.path.dirname(os.path.abspath(__file__))
-        self.body, self.wheel, self.prop = (
-            pygame.image.load(os.path.join(folder, name + ".png")).convert_alpha()
-            for name in ("plane", "wheel", "prop"))
-        random.seed(3)
-        self.clouds = [(i % 5 * 320 + random.uniform(0, 150), i // 5 * 320 + random.uniform(0, 150),
-                        random.uniform(0.6, 1.2)) for i in range(25)]
-
-    def text(self, s, pos, font=None, color=INK, center=False):
-        img = (font or self.font).render(s, True, color)
-        rect = img.get_rect(center=pos) if center else img.get_rect(topleft=pos)
-        self.screen.blit(img, rect)
-
-    def to_screen(self, z, pitch):
-        c, s = math.cos(pitch), math.sin(pitch)
-        X, Y = z.real * 45, z.imag * 45
-        return (W / 2 - X * c - Y * s, VIEW_H / 2 + X * s - Y * c)
-
-    def background(self, p):
-        self.screen.fill(PANEL)
-        for x in range(int(-p.x * 4 % 100), W, 100):
-            pygame.draw.line(self.screen, (224, 218, 204), (x, 0), (x, VIEW_H))
-        for y in range(int((VIEW_H / 2 + p.h * 4) % 100), VIEW_H, 100):
-            pygame.draw.line(self.screen, (224, 218, 204), (0, y), (W, y))
-
-        def at(x, y):
-            return (W / 2 + x, VIEW_H / 2 - y)
-
-        drop = 54 + p.h * 4
-        if drop < 900:
-            pygame.draw.polygon(self.screen, (205, 199, 182), [
-                at(-1400, -drop), at(1400, -drop), at(1400, -drop - 1500), at(-1400, -drop - 1500)])
-            for i in range(28):
-                x = (i * 100 - p.x * 4) % 2800 - 1400
-                pygame.draw.line(self.screen, CYAN, at(x, -drop - 15), at(x + 45, -drop - 15), 6)
-
-    def airflow(self, p, dt):
-        if p.V < 3:
-            return
-        self.flow.step(p, dt, -(54 + p.h * 4) / 45)
-        floor = -(54 + p.h * 4) / 45
-        for trail in self.flow.air:
-            w = trail[-1]
-            if w.imag >= floor:
-                pygame.draw.circle(self.screen, (122, 148, 170),
-                                   (int(W / 2 + w.real * 45), int(VIEW_H / 2 - w.imag * 45)), 2)
-
-    def eddies(self, p):
-        if p.sep < 0.1 or p.V < 3:
-            return
-        side = 1 if p.aoa >= 0 else -1
-        start = 2.0 - 3.6 * p.sep
-        for i in range(8):
-            X = start + 0.3 + (i * 0.65 + self.clock_t * 0.7) % (5.6 - start)
-            top = self.flow.shear_height(X, p.aoa, p.sep)
-            if not top:
-                continue
-            r = 0.12 + top * 0.25
-            centre = complex(X, side * (0.1 + top * 0.5))
-            spin = -side * self.clock_t * 5 + i
-            pts = [self.to_screen(centre + cmath.rect(r * (0.4 + j / 20), spin - side * j * 0.4),
-                                  p.pitch) for j in range(13)]
-            pygame.draw.lines(self.screen, (168, 50, 40), False, pts, 3)
-
-    def explosion(self, p, dt):
-        if p.crash_timer <= 0:
-            self.debris = None
-            return
-        kind, speed, way, vx, vy, nose = p.crash
-        ground = VIEW_H / 2 + 54 + p.h * 4
-        size = max(0.5, min(2.0, speed / 80))
-        fire = [(255, 220, 90), (245, 140, 30), (200, 60, 30), (90, 85, 80)]
-        if self.debris is None:
-            self.debris, self.age = [], 0.0
-            self.pieces = self.break_up(kind, way, vx, vy, nose, ground)
-            for i in range(int(90 * size)):
-                if kind == "dive":                    # tall column thrown upwards
-                    v = (random.gauss(0, 80), -random.uniform(40, 420) * size)
-                    spot = (W / 2 + random.gauss(0, 12), ground)
-                elif kind == "slide":                 # wreckage carries on forwards
-                    v = (way * random.uniform(40, 650) * size, -random.uniform(0, 140))
-                    spot = (W / 2 + random.gauss(0, 30), ground - 8)
-                else:
-                    v = (random.gauss(0, 90), -random.uniform(0, 90))
-                    spot = (W / 2 + random.gauss(0, 40), ground)
-                color = random.choice(fire if kind != "thud" else [(150, 135, 110), (90, 85, 80)])
-                self.debris.append([*spot, *v, color, random.uniform(3, 11) * size])
-        self.age += dt
-        if kind == "dive":
-            pygame.draw.ellipse(self.screen, (60, 50, 40), (W / 2 - 70 * size, ground - 8, 140 * size, 22))
-            if self.age < 0.6:                        # shock wave
-                r = 40 + 600 * self.age
-                pygame.draw.circle(self.screen, (250, 180, 60), (W / 2, int(ground)), int(r), 4)
-        elif kind == "slide":
-            length = min(560, 500 * self.age * size)
-            pygame.draw.line(self.screen, (60, 50, 40), (W / 2, ground + 4), (W / 2 + way * length, ground + 4), 9)
-        for part in self.pieces:                      # gravity, bounce, friction
-            image, pos, vel = part[0], part[1], part[2]
-            vel.y += 500 * dt
-            pos += vel * dt
-            part[3] += part[4] * dt
-            turned = pygame.transform.rotozoom(image, part[3], 1)
-            low = pos.y + min(image.get_size()) * 0.35
-            if low > ground:
-                pos.y -= low - ground
-                if vel.y > 60:                        # bounce and lose energy
-                    vel.y *= -0.3
-                    vel.x *= 0.75
-                    part[4] *= 0.6
-                else:
-                    vel.y = 0
-                    vel.x -= math.copysign(min(abs(vel.x), 260 * dt), vel.x)
-                    part[4] *= max(0.0, 1 - 6 * dt)
-            self.screen.blit(turned, turned.get_rect(center=pos))
-            if self.age < 2.5 and random.random() < 4 * dt:      # burning wreckage
-                self.debris.append([pos.x, pos.y, random.gauss(0, 15), -40, (90, 85, 80), 4])
-        for d in self.debris:
-            d[0] += d[2] * dt
-            d[1] += d[3] * dt
-            d[2] *= 1 - 1.4 * dt
-            d[3] += (-50 if d[4] == (90, 85, 80) else 260) * dt
-            if d[1] > ground:
-                d[1], d[3] = ground, 0
-            radius = d[5] * max(0.0, 1 - self.age / 3.5) * (1 + self.age)
-            if radius >= 1:
-                pygame.draw.circle(self.screen, d[4], (int(d[0]), int(d[1])), int(radius))
-
-    def break_up(self, kind, way, vx, vy, nose, ground):
-        """Cut the aircraft into pieces. Each starts with the impact velocity."""
-        pieces = []
-        cuts = [self.body.subsurface((x, 0, w, 240)).copy() for x, w in ((0, 130), (130, 80), (210, 90), (300, 120))]
-        cuts = [c.subsurface(c.get_bounding_rect()).copy() for c in cuts]
-        offsets = [-145, -40, 45, 135]                # where each sat, pixels forward
-        for image, along in zip(cuts + [self.wheel, self.wheel, self.prop], offsets + [-15, 100, 162]):
-            pos = pygame.Vector2(W / 2 + math.cos(nose) * along, min(ground - 20, ground - 40 - math.sin(nose) * along))
-            if kind == "dive":                        # stops dead, pieces thrown sideways
-                vel = pygame.Vector2(vx * 2 + random.gauss(0, abs(vy) * 1.6), -random.uniform(0.3, 1.0) * abs(vy) * 3)
-            elif kind == "slide":                     # momentum carries them along
-                vel = pygame.Vector2(vx * 4 * random.uniform(0.4, 1.0), -abs(vy) * 4 - random.uniform(30, 220))
-            else:
-                vel = pygame.Vector2(vx * 4 + random.gauss(0, 50), -random.uniform(40, 140))
-            spin = random.uniform(-400, 400) if kind != "thud" else random.uniform(-90, 90)
-            pieces.append([image, pos, vel, math.degrees(nose), spin])
-        return pieces
-
-    def plane(self, p):
-        for X in (-2.3, 0.3):                       # landing gear
-            wheel = self.to_screen(complex(X, -0.25 - 0.65 * p.gear), p.pitch)
-            top = self.to_screen(complex(X, -0.2), p.pitch)
-            pygame.draw.line(self.screen, INK, top, wheel, 6)
-            self.screen.blit(self.wheel, self.wheel.get_rect(center=wheel))
-        self.sprite(self.body, (W / 2, VIEW_H / 2), p.pitch)
-        if p.brake > 0:                             # airbrake panel lifts up
-            base = complex(0.9, 0.42)
-            edge = base + cmath.rect(0.95, math.radians(70 * p.brake))
-            pygame.draw.line(self.screen, RED, self.to_screen(base, p.pitch), self.to_screen(edge, p.pitch), 7)
-        hinge = complex(3.05, 0.1)
-        tip = hinge + cmath.rect(0.85, math.radians((p.req_aoa - 3) * 1.6))
-        pygame.draw.line(self.screen, INK, self.to_screen(hinge, p.pitch), self.to_screen(tip, p.pitch), 6)
-        spin = abs(math.sin(self.clock_t * (8 + 40 * p.throttle)))
-        blade = pygame.transform.smoothscale(self.prop, (12, 10 + int(80 * spin)))
-        self.sprite(blade, self.to_screen(complex(-3.6, 0), p.pitch), p.pitch)
-
-    def sprite(self, image, centre, pitch):
-        turned = pygame.transform.rotozoom(image, math.degrees(pitch), 1)
-        self.screen.blit(turned, turned.get_rect(center=centre))
-
-    def tag(self, words, center, color):
-        img = self.bold.render(words, True, color, PANEL)
-        self.screen.blit(img, img.get_rect(center=center))
-
-    def arrow(self, angle, force, color, name):
-        ux, uy = math.cos(angle), -math.sin(angle)
-        if force < 0:
-            ux, uy, force = -ux, -uy, -force
-        length = min(force / 55, 195)
-        start = (W / 2, VIEW_H / 2)
-        end = (start[0] + ux * length, start[1] + uy * length)
-        if length > 2:
-            pygame.draw.line(self.screen, color, start, end, 9)
-            head = min(18, length)
-            pygame.draw.polygon(self.screen, color, [
-                (end[0] + ux * head, end[1] + uy * head),
-                (end[0] - uy * head * .7, end[1] + ux * head * .7),
-                (end[0] + uy * head * .7, end[1] - ux * head * .7)])
-        self.tag(f"{name} {force * LB:,.0f} lb", (end[0] + ux * 75, end[1] + uy * 30), color)
-
-    def gauge(self, x, title, value, lo, hi, step, digits, red=None, bug=None, scale=1):
-        centre = pygame.Vector2(x, 672)
-
-        def aim(v):
-            a = math.radians(135 + 270 * (max(lo, min(hi, v)) - lo) / (hi - lo))
-            return pygame.Vector2(math.cos(a), math.sin(a))
-
-        pygame.draw.circle(self.screen, (120, 124, 130), centre, 68)
-        pygame.draw.circle(self.screen, (14, 15, 17), centre, 63)
-        for i in range(int((hi - lo) / step) + 1):
-            mark = lo + i * step
-            color = (235, 70, 60) if red is not None and mark >= red else (230, 232, 235)
-            pygame.draw.line(self.screen, color, centre + aim(mark) * 53, centre + aim(mark) * 62, 2)
-            self.text(f"{mark / scale:g}", centre + aim(mark) * 42, color=color, center=True)
-        if bug is not None:                           # what the stick is asking for
-            pygame.draw.line(self.screen, (255, 80, 220), centre + aim(bug) * 46, centre + aim(bug) * 66, 5)
-        pygame.draw.line(self.screen, WHITE, centre, centre + aim(value) * 55, 4)
-        pygame.draw.circle(self.screen, (120, 124, 130), centre, 6)
-        self.text(title, (x, 715), color=(190, 195, 200), center=True)
-        self.text(digits, (x, 748), color=WHITE, center=True)
-
-    def throttle_lever(self, rect, amount, thrust):
-        self.text("THROTTLE", (rect.centerx, 614), color=WHITE, center=True)
-        pygame.draw.rect(self.screen, (10, 10, 12), rect, border_radius=6)
-        y = rect.bottom - amount * rect.h
-        pygame.draw.line(self.screen, (150, 154, 160), (rect.centerx, rect.bottom), (rect.centerx, y), 6)
-        pygame.draw.rect(self.screen, (15, 15, 15), (rect.centerx - 30, y - 9, 60, 18), border_radius=6)
-        pygame.draw.rect(self.screen, (200, 200, 205), (rect.centerx - 30, y - 9, 60, 18), 2, border_radius=6)
-        self.text(f"{amount:.0%}  {thrust * LB:,.0f} lb", (rect.centerx, 750), color=WHITE, center=True)
-
-    def stick(self, rect, req):
-        c = pygame.Vector2(rect.center)
-        pygame.draw.circle(self.screen, (25, 26, 29), c, 66)
-        pygame.draw.circle(self.screen, (120, 124, 130), c, 66, 3)
-        u = (req - 3) / 17 if req >= 3 else (req - 3) / 13
-        knob = c + (0, 46 * math.copysign(abs(u) ** (1 / 1.5), u))
-        pygame.draw.line(self.screen, (170, 174, 180), c, knob, 10)
-        pygame.draw.circle(self.screen, (12, 12, 12), knob, 23)
-        pygame.draw.circle(self.screen, (200, 60, 50), knob + (0, -6), 7)
-        for words, y in (("PUSH", -53), ("PULL", 53)):
-            self.text(words, c + (38, y * 0.7), color=(190, 195, 200), center=True)
-
-    def draw(self, p, sliders, dt):
-        self.clock_t += dt * p.V / 50 * 3
-        self.screen.set_clip((0, 0, W, VIEW_H))
-        self.background(p)
-        self.airflow(p, dt)
-        if p.crash_timer <= 0:
-            self.plane(p)
-            self.eddies(p)
-        self.explosion(p, dt)
-        g = p.gamma
-        if p.crash_timer <= 0:
-            self.arrow(g + math.pi / 2, p.lift, (46, 112, 74), "Lift")
-            self.arrow(-math.pi / 2, p.weight, (94, 68, 128), "Weight")
-            self.arrow(p.pitch, p.thrust, (176, 106, 24), "Thrust")
-            self.arrow(g + math.pi, p.drag, RED, "Drag")
-        if p.crash_timer > 0:
-            self.text(p.crash_reason + " Starting again...", (W - 370, 70), self.bold, RED, True)
-        elif p.sep > 0.3:
-            self.text("STALL: reduce angle of attack",
-                      (W - 260, 60), self.bold, RED, True)
-        if p.V * KNOTS > VNE:
-            self.text("OVERSPEED: reduce thrust", (W - 260, 90), self.bold, RED, True)
-        card = pygame.Rect(14, 44, 390, 196)
-        pygame.draw.rect(self.screen, WHITE, card, border_radius=4)
-        pygame.draw.rect(self.screen, DIM, card, 2, border_radius=4)
-        rows = (
-            ("Lift   L = 1/2 x density x speed² x wing area x CL", INK),
-            (f"L = 0.5 x {p.rho:.3f} x {p.V:.1f}² x {p.AREA:.1f} x {p.cl:.2f} = {p.lift:,.0f} N", (46, 112, 74)),
-            ("Drag   D = 1/2 x density x speed² x wing area x CD", INK),
-            (f"D = 0.5 x {p.rho:.3f} x {p.V:.1f}² x {p.AREA:.1f} x {p.cd:.3f} = {p.drag:,.0f} N" + ("  (brake x1.9)" if p.brake_out else ""), RED),
-            ("Weight   W = mass x gravity", INK),
-            (f"W = {p.MASS:,.0f} x {p.G:.2f} = {p.weight:,.0f} N", (94, 68, 128)),
-            ("Thrust   T = throttle x maximum thrust", INK),
-            (f"T = {p.thrust / p.MAX_THRUST:.0%} x {p.MAX_THRUST:,.0f} = {p.thrust:,.0f} N", (176, 106, 24)),
-        )
-        for i, (line, color) in enumerate(rows):
-            self.text(line, (26, 54 + i * 22), color=color)
-        self.text("kg/m³, m/s, m²   (1 lb of force = 4.45 N)", (26, 248), color=CYAN)
-        if not p.gear_down and p.h < 150 and p.vy < -1:
-            self.text("GEAR IS UP: lower it to land", (W - 260, 120), self.bold, RED, True)
-        self.screen.set_clip(None)
-        pygame.draw.rect(self.screen, (52, 56, 62), (0, VIEW_H, W, H - VIEW_H))
-        pygame.draw.rect(self.screen, (25, 26, 29), (0, VIEW_H, W, 5))
-        stick_box, lever = sliders
-        self.stick(stick_box, p.req_aoa)
-        self.gauge(265, "IAS", p.V * KNOTS, 0, 300, 50, f"{p.V * KNOTS:.0f} kt", red=VNE)
-        self.gauge(410, "AOA", p.aoa, -10, 25, 5, f"{p.aoa:+.1f}°", red=16, bug=p.req_aoa)
-        height = max(0.0, p.h - p.floor()) * FEET
-        self.gauge(555, "ALT", height, 0, 5000, 1000, f"{height:,.0f} ft", scale=1000)
-        self.gauge(700, "V/S", p.vy * FPM, -4000, 4000, 2000, f"{p.vy * FPM:+,.0f}", scale=1000)
-        self.throttle_lever(lever, p.throttle, p.thrust)
-
-
-PAGES = (
-    ("Before you fly", "parts", "This is a light, single-engine aircraft with a mass of 1,000 kg. Before flying it, it helps to know what each part is for.\nThe wing carries the weight. The tail keeps the aircraft pointing steadily, and the hinged elevator on it raises or lowers the nose.\nThe propeller pulls the aircraft along. The wheels and the airbrake can be moved in flight. Both change how much the air holds you back."),
-    ("Four forces", "forces", "Everything the aircraft does comes from four forces. Click an arrow to read about one.\nIn straight and level flight at a steady speed they cancel in pairs: lift equals weight, and thrust equals drag.\nCancelling does not mean stopping. It means nothing changes. When one force grows, the aircraft speeds up, slows down or curves until they balance again."),
-    ("Newton's laws", "newton", "Isaac Newton published three laws of motion in 1687. An aircraft obeys all of them.\nFirst law: an object keeps a steady velocity unless a net force acts on it. In steady flight the four forces add up to zero.\nSecond law: acceleration equals net force divided by mass, a = F / m. This simulator uses it 120 times every second.\nThird law: every force has an equal and opposite partner. Wings and propellers push air one way and are pushed the other."),
-    ("How a wing lifts", "lift", "A wing meets the air at a small angle and leaves it moving slightly downwards. Pushing air down takes force. By Newton's third law, the air pushes back up on the wing just as hard.\nYou can also measure it as pressure: lower on top, higher underneath. This is not a second source of lift. It is how the force reaches the wing.\nYou may hear that air over the top must meet the air underneath at the back edge. It does not have to. Air over the top actually arrives first."),
-    ("Angle of attack", "curve", "Angle of attack is the angle between the wing and the oncoming air. It is not the angle of the nose above the horizon.\nThe graph is calculated by this simulator. Lift rises steadily with angle of attack, reaches a peak near 15 to 16 degrees, then falls. That fall, shaded red, is the stall.\nSpeed matters too. Lift grows with the square of airspeed, so a slow aircraft needs a larger angle to carry the same weight."),
-    ("Drag", "drag", "Drag comes in two main kinds. Parasite drag is the cost of pushing a shape through the air. It grows with the square of speed.\nInduced drag is the price of making lift. It is largest when flying slowly, at a high angle of attack.\nAdd them together and there is a speed where total drag is smallest. Fly faster or slower than that and you need more thrust to stay level."),
-    ("The stall", "stall", "Air can only follow the curve of the wing up to a point. Past the critical angle it breaks away from the upper surface and churns.\nLift drops and drag rises sharply. A stall has nothing to do with the engine stopping.\nThis aircraft stalls at about 73 knots in level flight. Pull up hard and it can stall at a much higher speed, because the angle is what counts.\nTo recover: push the joystick up to lower the nose, then add power."),
-    ("Taking off", "takeoff", "Set full thrust. At first the elevator does almost nothing, because too little air is flowing over it.\nAt about 80 knots, pull the joystick down, towards you, to raise the nose. The wing meets the air at a bigger angle, lift exceeds weight and you leave the ground.\nOnce climbing, return the joystick to the middle and raise the wheels. Less drag means a better climb."),
-    ("Wind and the runway", "wind", "The wing responds to airspeed, the speed of the air passing it. The runway only cares about your speed over the ground.\nFacing into a 20 knot wind, you already have 20 knots of airspeed while parked. You need only 60 knots over the ground to have 80 over the wing.\nLower ground speed means a shorter roll and gentler wear on the tyres. Landing into wind helps in the same way."),
-    ("Coming down", "landing", "To descend, reduce thrust. Drag is now greater than thrust, so the aircraft trades height for the energy it needs.\nThe airbrake multiplies drag by 1.9, letting you come down more steeply without building up speed.\nAfter touchdown, close the throttle and switch on the wheel brakes. Lower the wheels before you reach the ground. Keep the joystick in the middle or pulled slightly down and the aircraft will soften the last few metres."),
-    ("What is simplified", "parts", "A model leaves things out. Knowing which is part of understanding it.\nThere is no wind, and the aircraft cannot roll or turn. Thrust does not fall as speed rises, as it would with a real propeller.\nThe airflow picture is a flat, idealised calculation, and the churning air in a stall is an illustration.\nThe flight helper that steadies the aircraft and softens landings does a job a pilot would normally do."),
-)
-FORCES = {
-    "Lift": "Made mainly by the wing, at right angles to the oncoming air. It depends on air density, airspeed squared, wing area and the lift coefficient.",
-    "Weight": "Newton's law of gravitation: the Earth pulls on every mass. Near the ground, mass times 9.81: 1,000 kg x 9.81 = 9,810 newtons. It points to the centre of the Earth whatever the aircraft is doing.",
-    "Thrust": "The propeller is a small rotating wing. It throws air backwards, and by Newton's third law the air pushes the aircraft forwards.",
-    "Drag": "The air's resistance, pointing back along the flight path. Wheels and airbrake both add to it.",
-}
-ARROWS = {"Lift": (0, -170, (46, 112, 74)), "Weight": (0, 180, (94, 68, 128)),
-          "Thrust": (240, 0, (176, 106, 24)), "Drag": (-240, 0, RED)}
-FIG = pygame.Vector2(825, 370)
-
-
-class Guide:
-    START = pygame.Rect(1000, 30, 160, 40)
-    BACK = pygame.Rect(900, 700, 120, 40)
-    NEXT = pygame.Rect(1040, 700, 120, 40)
-
-    def __init__(self, view):
-        self.view, self.page, self.force = view, 0, None
-        self.title_font, self.body = pygame.font.Font(None, 46), pygame.font.Font(None, 23)
-        self.demo = SimpleNamespace(V=45, gamma=0.0, pitch=0.05, aoa=3.0, cl=0.3, sep=0.0, h=600,
-                                    x=0.0, throttle=0.3, gear=1.0, req_aoa=3.0, brake=0.0)
-
-    def click(self, pos):
-        last = self.page == len(PAGES) - 1
-        if self.START.collidepoint(pos) or (last and self.NEXT.collidepoint(pos)):
-            return True
-        if self.NEXT.collidepoint(pos):
-            self.page, self.force = self.page + 1, None
-        if self.BACK.collidepoint(pos) and self.page:
-            self.page, self.force = self.page - 1, None
-        if PAGES[self.page][1] == "forces":
-            x, y = pygame.Vector2(pos) - FIG
-            for name, (dx, dy, _) in ARROWS.items():
-                n = math.hypot(dx, dy)
-                if 30 < (x * dx + y * dy) / n < n + 70 and abs(x * dy - y * dx) / n < 35:
-                    self.force = name
-        return False
-
-    def button(self, rect, label, color):
-        screen = self.view.screen
-        hover = rect.collidepoint(pygame.mouse.get_pos())
-        pygame.draw.rect(screen, (20, 21, 24), rect, border_radius=6)
-        face = rect.inflate(-6, -6)
-        pygame.draw.rect(screen, (90, 95, 104) if hover else (70, 74, 82), face, border_radius=4)
-        lamp = (90, 95, 100) if color == WHITE else color
-        pygame.draw.rect(screen, lamp, (face.x + 7, face.y + 7, 8, face.h - 14))
-        self.view.text(label.upper(), face.center, self.view.bold, WHITE, center=True)
-
-    def arrow(self, start, end, color, width=4):
-        a, b = pygame.Vector2(start), pygame.Vector2(end)
-        u = (b - a).normalize()
-        side = pygame.Vector2(-u.y, u.x)
-        pygame.draw.line(self.view.screen, color, a, b, width)
-        pygame.draw.polygon(self.view.screen, color, [b + u * 14, b + side * 7, b - side * 7])
-
-    def label(self, words, pos, target=None, color=INK):
-        if target:
-            pygame.draw.aaline(self.view.screen, color, pos, target)
-            pygame.draw.circle(self.view.screen, color, target, 4)
-        img = self.body.render(words, True, color, PANEL)
-        self.view.screen.blit(img, img.get_rect(center=pos))
-
-    def paragraphs(self, words, y):
-        for para in words.split("\n"):
-            line = ""
-            for word in para.split():
-                if self.body.size(line + word)[0] > 390:
-                    self.view.text(line, (50, y), self.body)
-                    line, y = "", y + 23
-                line += word + " "
-            self.view.text(line, (50, y), self.body)
-            y += 39
-
-    def graph(self, xlabel, ylabel, xr, yr, curves):
-        screen, box = self.view.screen, pygame.Rect(560, 150, 560, 420)
-
-        def at(x, y):
-            return (box.x + (x - xr[0]) / (xr[1] - xr[0]) * box.w, box.bottom - (y - yr[0]) / (yr[1] - yr[0]) * box.h)
-
-        for i in range(6):
-            x, y = xr[0] + i * (xr[1] - xr[0]) / 5, yr[0] + i * (yr[1] - yr[0]) / 5
-            pygame.draw.line(screen, DIM, at(x, yr[0]), at(x, yr[1]))
-            pygame.draw.line(screen, DIM, at(xr[0], y), at(xr[1], y))
-            self.label(f"{x:g}", (at(x, 0)[0], box.bottom + 16))
-            self.label(f"{y:g}", (box.x - 30, at(xr[0], y)[1]))
-        for name, color, pts in curves:
-            pygame.draw.lines(screen, color, False, [at(*p) for p in pts], 3)
-        for i, (name, color, _) in enumerate(curves):
-            self.label(name, (box.x + 90 + i * 180, box.y - 22), color=color)
-        self.label(xlabel, (box.centerx, box.bottom + 44))
-        self.label(ylabel, (box.x, box.y - 46))
-        return at
-
-    def curve_figure(self):
-        test, pts = Aircraft(), []
-        for a in range(0, 25):
-            test.aoa, test.sep = a, smooth((a - 14) / 8)
-            test.forces()
-            pts.append((a, test.cl))
-        peak = max(pts, key=lambda point: point[1])
-        left = 560 + peak[0] / 25 * 560
-        pygame.draw.rect(self.view.screen, (240, 213, 206), (left, 150, 1120 - left, 420))
-        at = self.graph("angle of attack (degrees)", "lift coefficient CL", (0, 25), (0, 1.5),
-                        [("lift coefficient", CYAN, pts)])
-        self.label("STALL starts at the peak", (770, 180), at(*peak), RED)
-        self.label("stalled: lift falls", (1025, 500), at(*pts[20]), RED)
-        self.label("more angle, more lift", (940, 440), at(*pts[8]), CYAN)
-
-    def drag_figure(self):
-        para, induced = [], []
-        for kt in range(80, 251, 5):
-            q = 0.5 * 1.225 * (kt / KNOTS) ** 2 * 9.0
-            para.append((kt, q * 0.027))
-            induced.append((kt, q * (9810 / q) ** 2 / (math.pi * 0.65 * 7)))
-        total = [(a, b + c) for (a, b), (_, c) in zip(para, induced)]
-        at = self.graph("airspeed (knots), level flight, wheels up", "drag (newtons)", (80, 250), (0, 2500),
-                   [("parasite", CYAN, para), ("induced", (176, 106, 24), induced), ("total", RED, total)])
-        best = min(total, key=lambda point: point[1])
-        self.label("least total drag", (700, 250), at(*best), RED)
-        self.label("slow: induced drag high", (770, 500), at(*induced[2]), (176, 106, 24))
-        self.label("fast: parasite drag high", (900, 210), at(*para[-6]), CYAN)
-
-    def plane_figure(self, kind, dt):
-        v, d = self.view, self.demo
-        d.aoa = {"stall": 21.0, "takeoff": 11.0, "landing": 5.0, "lift": 7.0}.get(kind, 3.0)
-        d.pitch, d.sep = math.radians(d.aoa), 1.0 if kind == "stall" else 0.0
-        d.cl = 0.8 if d.sep else 0.02 + 0.085 * d.aoa
-        d.brake = 1.0 if kind == "landing" else 0.0
-        v.background(d)
-        v.airflow(d, dt)
-        v.plane(d)
-        v.eddies(d)
-        picture = v.screen.subsurface((265, 80, 670, 440)).copy()
-        v.screen.fill(PANEL)
-        v.screen.blit(picture, (490, 150))
-        pygame.draw.rect(v.screen, DIM, (490, 150, 670, 440), 1)
-
-    def draw(self, dt):
-        v = self.view
-        v.clock_t += dt * 3
-        title, kind, words = PAGES[self.page]
-        v.screen.fill(PANEL)
-        if kind == "curve":
-            self.curve_figure()
-        elif kind == "drag":
-            self.drag_figure()
-        elif kind == "newton":
-            rows = (("1st law: forces balanced, speed stays the same", None),
-                    ("2nd law: 4,500 N / 1,000 kg = 4.5 m/s² (before drag)", "go"),
-                    ("3rd law: propeller pushes air back, air pushes plane forward", "pair"))
-            for i, (caption, mode) in enumerate(rows):
-                y = 200 + i * 150
-                v.text(caption, (540, y - 70), v.bold)
-                v.screen.blit(pygame.transform.rotozoom(v.body, 0, 0.5), (720, y - 50))
-                if mode is None:
-                    self.arrow((720, y + 10), (620, y + 10), RED)
-                    self.arrow((930, y + 10), (1030, y + 10), (176, 106, 24))
-                else:
-                    self.arrow((930, y + 10), (1100, y + 10), (176, 106, 24), 7)
-                if mode == "pair":
-                    self.arrow((720, y + 10), (550, y + 10), CYAN, 7)
-        elif kind == "wind":
-            for i, (name, ground, wind) in enumerate((("Into a 20 kt wind", 60, 20), ("Still air", 80, 0),
-                                                      ("20 kt wind from behind", 100, -20))):
-                y = 190 + i * 140
-                self.label(name, (590, y - 25))
-                v.screen.blit(pygame.transform.rotozoom(v.body, 0, 0.4), (500, y - 30))
-                if wind:
-                    self.arrow((720, y + 18), (680, y + 18) if wind > 0 else (760, y + 18), CYAN if wind > 0 else RED)
-                self.arrow((790, y), (790 + ground * 3, y), INK, 8)
-                self.label(f"over the ground {ground} kt", (900, y - 20))
-                self.arrow((790, y + 34), (1030, y + 34), (46, 112, 74), 8)
-                self.label("over the wing 80 kt", (900, y + 56), color=(46, 112, 74))
-        else:
-            self.plane_figure(kind, dt)
-        if kind == "parts":
-            for name, spot, place in (("Propeller", (162, 0), (1080, 280)), ("Cockpit", (20, -36), (930, 230)),
-                                      ("Wing", (0, 0), (900, 500)), ("Fin", (-153, -54), (600, 240)),
-                                      ("Elevator", (-162, -5), (580, 450)), ("Wheels", (104, 40), (1040, 500))):
-                self.label(name, place, FIG + spot)
-        elif kind == "forces":
-            for name, (dx, dy, color) in ARROWS.items():
-                self.arrow(FIG, FIG + (dx, dy), color, 8 if name == self.force else 3)
-                self.label(name, FIG + (dx, dy) + pygame.Vector2(dx, dy).normalize() * 45, color=color)
-            if self.force:
-                title, words = self.force, FORCES[self.force] + "\nClick another arrow to compare."
-        elif kind == "lift":
-            self.arrow(FIG, FIG + (0, -160), (46, 112, 74))
-            self.label("lower pressure", (990, 250), FIG + (30, -18), CYAN)
-            self.label("higher pressure", (990, 500), FIG + (30, 22), RED)
-            for y in (20, 55):
-                self.arrow(FIG + (-190, y), FIG + (-280, y + 35), CYAN)
-            self.label("air leaves heading down", (640, 500), color=CYAN)
-        elif kind == "takeoff":
-            self.label("nose raised, wing at about 11 degrees", (825, 555))
-        elif kind == "landing":
-            self.label("airbrake out", (990, 260), FIG + (-55, -45), RED)
-        elif kind == "stall":
-            self.label("air has separated", (700, 220), FIG + (-60, -40), RED)
-        pygame.draw.rect(v.screen, (28, 40, 62), (0, 0, W, 24))
-        v.text(f"PILOT'S HANDBOOK   SECTION {self.page + 1}", (50, 5), color=WHITE)
-        v.text(title.upper(), (50, 44), self.title_font, (28, 40, 62))
-        pygame.draw.line(v.screen, INK, (50, 88), (440, 88), 2)
-        self.paragraphs(words, 112)
-        v.text(f"{self.page + 1} of {len(PAGES)}", (50, 712), self.body)
-        self.button(self.START, "To cockpit", WHITE)
-        if self.page:
-            self.button(self.BACK, "Back", WHITE)
-        self.button(self.NEXT, "Start flying" if self.page == len(PAGES) - 1 else "Next", WHITE)
-
-
-async def main():
-    pygame.mixer.pre_init(44100, -16, 1)
-    pygame.init()
-    alarms = Warnings()
-    screen = pygame.display.set_mode((W, H), 0 if sys.platform == "emscripten" else pygame.SCALED | pygame.RESIZABLE)
-    pygame.display.set_caption("THE PRINCIPLES OF FLIGHT")
-    plane, view, clock = Aircraft(), Renderer(screen), pygame.time.Clock()
-    sliders = [pygame.Rect(30, 612, 136, 136), pygame.Rect(842, 630, 16, 104)]
-    active, accumulator = None, 0.0
-    gear_button = pygame.Rect(960, 708, 210, 46)
-    brake_button = pygame.Rect(960, 659, 210, 46)
-    wheel_button = pygame.Rect(960, 610, 210, 46)
-    guide, in_guide = Guide(view), True
-    guide_button = pygame.Rect(W - 130, 40, 110, 38)
-    while True:
-        frame = min(clock.tick(60) / 1000, 0.1)
-        for e in pygame.event.get():
-            if e.type == pygame.QUIT:
-                pygame.quit()
-                return
-            if e.type == pygame.MOUSEBUTTONDOWN and e.button == 1:
-                if in_guide:
-                    in_guide = not guide.click(e.pos)
-                    continue
-                if gear_button.collidepoint(e.pos) and not plane.on_ground:
-                    plane.gear_down = not plane.gear_down
-                if brake_button.collidepoint(e.pos):
-                    plane.brake_out = not plane.brake_out
-                if wheel_button.collidepoint(e.pos):
-                    plane.wheel_brake = not plane.wheel_brake
-                if guide_button.collidepoint(e.pos):
-                    in_guide, active = True, None
-                    continue
-                active = next((i for i, r in enumerate(sliders)
-                               if r.inflate(30, 30).collidepoint(e.pos)), None)
-            if e.type == pygame.MOUSEBUTTONUP:
-                active = None
-        if active is not None:
-            r = sliders[active]
-            frac = max(0.0, min(1.0, (r.bottom - pygame.mouse.get_pos()[1]) / r.h))
-            if active == 0:
-                u = max(-1.0, min(1.0, (pygame.mouse.get_pos()[1] - r.centery) / 46))
-                if abs(u) < 0.15:
-                    u = 0.0
-                u = math.copysign(abs(u) ** 1.5, u)
-                plane.req_aoa = round((3 + u * (17 if u >= 0 else 13)) * 2) / 2
-            else:
-                plane.throttle = frac
-        if in_guide:
-            guide.draw(frame)
-            pygame.display.flip()
-            await asyncio.sleep(0)  # lets the browser update
-            continue
-        accumulator += frame
-        while accumulator >= DT:
-            plane.step(DT)
-            accumulator -= DT
-        alarms.update(plane, frame)
-        view.draw(plane, sliders, frame)
-        guide.button(guide_button, "Handbook", WHITE)
-        guide.button(wheel_button, "Wheel brakes " + ("ON" if plane.wheel_brake else "off"),
-                     (235, 80, 60) if plane.wheel_brake else WHITE)
-        guide.button(brake_button, "Airbrake " + ("OUT" if plane.brake_out else "in"),
-                     (240, 180, 50) if plane.brake_out else WHITE)
-        guide.button(gear_button, "Gear " + ("DOWN" if plane.gear_down else "UP"),
-                     WHITE if plane.gear_down else (232, 214, 160))
-        pygame.display.flip()
-        await asyncio.sleep(0)
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>The Principles of Flight</title>
+<style>html,body{margin:0;height:100%;background:#1b1d21;display:flex;align-items:center;justify-content:center}canvas{width:min(100vw,157.9vh);touch-action:none}</style></head><body><canvas width="1200" height="760"></canvas><script>
+const PAGES=[["Before you fly", "parts", "This is a light, single-engine aircraft with a mass of 1,000 kg. Before flying it, it helps to know what each part is for.\nThe wing carries the weight. The tail keeps the aircraft pointing steadily, and the hinged elevator on it raises or lowers the nose.\nThe propeller pulls the aircraft along. The wheels and the airbrake can be moved in flight. Both change how much the air holds you back."], ["Four forces", "forces", "Everything the aircraft does comes from four forces. Click an arrow to read about one.\nIn straight and level flight at a steady speed they cancel in pairs: lift equals weight, and thrust equals drag.\nCancelling does not mean stopping. It means nothing changes. When one force grows, the aircraft speeds up, slows down or curves until they balance again."], ["Newton's laws", "newton", "Isaac Newton published three laws of motion in 1687. An aircraft obeys all of them.\nFirst law: an object keeps a steady velocity unless a net force acts on it. In steady flight the four forces add up to zero.\nSecond law: acceleration equals net force divided by mass, a = F / m. This simulator uses it 120 times every second.\nThird law: every force has an equal and opposite partner. Wings and propellers push air one way and are pushed the other."], ["How a wing lifts", "lift", "A wing meets the air at a small angle and leaves it moving slightly downwards. Pushing air down takes force. By Newton's third law, the air pushes back up on the wing just as hard.\nYou can also measure it as pressure: lower on top, higher underneath. This is not a second source of lift. It is how the force reaches the wing.\nYou may hear that air over the top must meet the air underneath at the back edge. It does not have to. Air over the top actually arrives first."], ["Angle of attack", "curve", "Angle of attack is the angle between the wing and the oncoming air. It is not the angle of the nose above the horizon.\nThe graph is calculated by this simulator. Lift rises steadily with angle of attack, reaches a peak near 15 to 16 degrees, then falls. That fall, shaded red, is the stall.\nSpeed matters too. Lift grows with the square of airspeed, so a slow aircraft needs a larger angle to carry the same weight."], ["Drag", "drag", "Drag comes in two main kinds. Parasite drag is the cost of pushing a shape through the air. It grows with the square of speed.\nInduced drag is the price of making lift. It is largest when flying slowly, at a high angle of attack.\nAdd them together and there is a speed where total drag is smallest. Fly faster or slower than that and you need more thrust to stay level."], ["The stall", "stall", "Air can only follow the curve of the wing up to a point. Past the critical angle it breaks away from the upper surface and churns.\nLift drops and drag rises sharply. A stall has nothing to do with the engine stopping.\nThis aircraft stalls at about 73 knots in level flight. Pull up hard and it can stall at a much higher speed, because the angle is what counts.\nTo recover: push the joystick up to lower the nose, then add power."], ["Taking off", "takeoff", "Set full thrust. At first the elevator does almost nothing, because too little air is flowing over it.\nAt about 80 knots, pull the joystick down, towards you, to raise the nose. The wing meets the air at a bigger angle, lift exceeds weight and you leave the ground.\nOnce climbing, return the joystick to the middle and raise the wheels. Less drag means a better climb."], ["Wind and the runway", "wind", "The wing responds to airspeed, the speed of the air passing it. The runway only cares about your speed over the ground.\nFacing into a 20 knot wind, you already have 20 knots of airspeed while parked. You need only 60 knots over the ground to have 80 over the wing.\nLower ground speed means a shorter roll and gentler wear on the tyres. Landing into wind helps in the same way."], ["Coming down", "landing", "To descend, reduce thrust. Drag is now greater than thrust, so the aircraft trades height for the energy it needs.\nThe airbrake multiplies drag by 1.9, letting you come down more steeply without building up speed.\nAfter touchdown, close the throttle and switch on the wheel brakes. Lower the wheels before you reach the ground. Keep the joystick in the middle or pulled slightly down and the aircraft will soften the last few metres."], ["What is simplified", "parts", "A model leaves things out. Knowing which is part of understanding it.\nThere is no wind, and the aircraft cannot roll or turn. Thrust does not fall as speed rises, as it would with a real propeller.\nThe airflow picture is a flat, idealised calculation, and the churning air in a stall is an illustration.\nThe flight helper that steadies the aircraft and softens landings does a job a pilot would normally do."]],FORCES={"Lift": "Made mainly by the wing, at right angles to the oncoming air. It depends on air density, airspeed squared, wing area and the lift coefficient.", "Weight": "Newton's law of gravitation: the Earth pulls on every mass. Near the ground, mass times 9.81: 1,000 kg x 9.81 = 9,810 newtons. It points to the centre of the Earth whatever the aircraft is doing.", "Thrust": "The propeller is a small rotating wing. It throws air backwards, and by Newton's third law the air pushes the aircraft forwards.", "Drag": "The air's resistance, pointing back along the flight path. Wheels and airbrake both add to it."};
+const img=d=>{const i=new Image();i.src='data:image/png;base64,'+d;return i},PLANE=img('iVBORw0KGgoAAAANSUhEUgAAAaQAAADwCAYAAABPJBBgAAAWfmNhQlgAABZ+anVtYgAAAB5qdW1kYzJwYQARABCAAACqADibcQNjMnBhAAAAFlhqdW1iAAAAR2p1bWRjMm1hABEAEIAAAKoAOJtxA3VybjpjMnBhOjY5Nzc1MTc4LTJkNWMtNGFmYS1hMDQ5LWQyNThmZDAzYTU3NwAAAAOTanVtYgAAAClqdW1kYzJhcwARABCAAACqADibcQNjMnBhLmFzc2VydGlvbnMAAAAAuGp1bWIAAABEanVtZGNib3IAEQAQgAAAqgA4m3ETYzJwYS5pbmdyZWRpZW50LnYzAAAAABhjMnNoUPmWdVhFUlj18aHxjfRrJwAAAGxjYm9yo2lkYzpmb3JtYXRpaW1hZ2UvcG5namluc3RhbmNlSUR4LHhtcDppaWQ6MDdmYmFhMGYtY2RiNS00ZmViLWI5ZDYtMzA0YTJmZWEzOWE2bHJlbGF0aW9uc2hpcGhwYXJlbnRPZgAAAeJqdW1iAAAAQWp1bWRjYm9yABEAEIAAAKoAOJtxE2MycGEuYWN0aW9ucy52MgAAAAAYYzJzaHEf+wVKbwaEsI7u2NDyLHgAAAGZY2JvcqJnYWN0aW9uc4KiZmFjdGlvbmtjMnBhLm9wZW5lZGpwYXJhbWV0ZXJzoWtpbmdyZWRpZW50c4GiY3VybHgtc2VsZiNqdW1iZj1jMnBhLmFzc2VydGlvbnMvYzJwYS5pbmdyZWRpZW50LnYzZGhhc2hYILWUPps3KR0eRA5QKwtd99jracSGgIMGQ1HrGDMBm6dLpGZhY3Rpb254HWNvbS5hbnRocm9waWMuY2xhdWRlLnByb3ZpZGVkanBhcmFtZXRlcnOheB9jb20uYW50aHJvcGljLm9yaWdpbi1jb25maWRlbmNlZ3Vua25vd25rZGVzY3JpcHRpb254ZkNsYXVkZSBwcm92aWRlZCB0aGlzIGZpbGUgYXQgdGhlIHJlcXVlc3Qgb2YgYSB1c2VyIGFuZCBtYXkgaGF2ZSBjcmVhdGVkIG9yIG1vZGlmaWVkIHRoZSBmaWxlIGNvbnRlbnRzLm1zb2Z0d2FyZUFnZW50oWRuYW1lZkNsYXVkZXJhbGxBY3Rpb25zSW5jbHVkZWT1AAAAyGp1bWIAAABAanVtZGNib3IAEQAQgAAAqgA4m3ETYzJwYS5oYXNoLmRhdGEAAAAAGGMyc2h9XQefiw7BFTXHEHLWWKDvAAAAgGNib3KlY2FsZ2ZzaGEyNTZjcGFkTQAAAAAAAAAAAAAAAABkaGFzaFggc3C2SInqgWKJvaXDyNHRN3nc9ZAS/azBCO3/4phkKPFkbmFtZW5qdW1iZiBtYW5pZmVzdGpleGNsdXNpb25zgaJlc3RhcnQYIWZsZW5ndGgZFooAAAI+anVtYgAAACdqdW1kYzJjbAARABCAAACqADibcQNjMnBhLmNsYWltLnYyAAAAAg9jYm9ypWNhbGdmc2hhMjU2aXNpZ25hdHVyZXhNc2VsZiNqdW1iZj0vYzJwYS91cm46YzJwYTo2OTc3NTE3OC0yZDVjLTRhZmEtYTA0OS1kMjU4ZmQwM2E1NzcvYzJwYS5zaWduYXR1cmVqaW5zdGFuY2VJRHgseG1wOmlpZDplMzhkOWRhYi00MTQzLTRmZDctOGEwYy1hMDhlMjUyOGQyNTJyY3JlYXRlZF9hc3NlcnRpb25zg6JjdXJseC1zZWxmI2p1bWJmPWMycGEuYXNzZXJ0aW9ucy9jMnBhLmluZ3JlZGllbnQudjNkaGFzaFggtZQ+mzcpHR5EDlArC1332OtpxIaAgwZDUesYMwGbp0uiY3VybHgqc2VsZiNqdW1iZj1jMnBhLmFzc2VydGlvbnMvYzJwYS5hY3Rpb25zLnYyZGhhc2hYIBbrrGaYTSfhCImemNuUAi8WIqi44v6JPXPOBTFq55MYomN1cmx4KXNlbGYjanVtYmY9YzJwYS5hc3NlcnRpb25zL2MycGEuaGFzaC5kYXRhZGhhc2hYILcsgZuacJWh5yUE4KePvdTu0W2u3XH3kt9NzHVJ7+IYdGNsYWltX2dlbmVyYXRvcl9pbmZvo2RuYW1lb0FudGhyb3BpYyBGaWxlc2d2ZXJzaW9uZTEuMC4wa3NwZWNWZXJzaW9uZTIuNC4wAAAQOGp1bWIAAAAoanVtZGMyY3MAEQAQgAAAqgA4m3EDYzJwYS5zaWduYXR1cmUAAAAQCGNib3LShFkCEqIBJhghWQIKMIICBjCCAY2gAwIBAgIUQOWgCu7COdC+uIP6BkIFPWdVEwAwCgYIKoZIzj0EAwMwSTEXMBUGA1UEChMOQW50aHJvcGljLCBQQkMxLjAsBgNVBAMTJUFudGhyb3BpYyBDb250ZW50IENyZWRlbnRpYWxzIFJvb3QgQ0EwHhcNMjYwODA3MTg0MzU2WhcNMjgwODA2MTk0MzU2WjBEMRcwFQYDVQQKEw5BbnRocm9waWMsIFBCQzEpMCcGA1UEAxMgQW50aHJvcGljIENsYXVkZSBDb250ZW50IFNpZ25pbmcwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASYegpry1AYBRTVNL1CpTlbROnY3dey+UrsF9C3phYrATN3ZHf93Mo8RQN0KOUuOn19P4oWNFWe5n2/She9N7eTo1gwVjAOBgNVHQ8BAf8EBAMCB4AwFQYDVR0lBA4wDAYKKwYBBAGD6F4CATAMBgNVHRMBAf8EAjAAMB8GA1UdIwQYMBaAFM5R4gSBTmRbI/jjxM+aPpzB11zCMAoGCCqGSM49BAMDA2cAMGQCMDFzHRSeAXrSy1WOzkbhPZ6Km2wGTmZ/2gK18k8BQGXyqz88Rdrz6CTX9flAnYNVxgIwcF9c3fVhqmJKpi+UhasNUMko69cyX6STPfta3Q8EjyzDjzoyrol46FP6VFHhvUcJoWNwYWRZDZ4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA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NZRUqKlJTMbGBEd9OgXBOZTSsCwDiXjMLcyEriR9uO4p7loFHspr/+TjOLMnfcyEKx6Y1vlIaM7FlEIlBgYupomHBhypGKrFA554qJnFw4//cc5RKJYwPDxSERQwd12pvr5+TFlqhXMMDw2psu2MMwamAS0YR7FYyhYKxe1MMPdCMTCttZ0vlJ5kWjsAoJnWBjcQsMw9jXW1P33ggR8O+JulBIXjCwkSQcxO9eejspIwMLNV5ovZ0aT1Llu2NuE4Zc4Y14gGm+A4jY7jLu1sBsW5DKJGa6kZFzXBYOBcAJ5b0GgMh8NN0NBKaV5bl0wEAhakoxAKBVGfTvkuQMTjMcTjMSgpwThDTSJRWQxQcM8qc9XGG3SrxYNNEQ8NVyhc8Si624G3ZEWphKHh0anLviuFvv4Bbw0mb5uMYXh4WJVsZ5xPF49ScbtbiDqzeDCmNWOMSamekbYa01ozyaQ2DAMwjD6dyfcBgD85aG6OFB977LHC4dwTStc+cZAgEcSxZ8rnqtq9CMxulXV2Akcah6i2ysIBwwhovlJJaTDGtAgYSwTjXtKHZIFAcI1hGjVKVSV9QDOloS3TSKTq6rifhAFU94V1xWdoeFiVffHQ0ILPLh7FQulJPUU8BJPSccVDaCYl04YhYBmsr3QMxGM+bNq0acr92Lp1cm2y6ZA1dGIhQSKIhcW83IuAm+Thf380s/e21auTGHe/D8TCjSVbN0kptSF4gDNtKkdnXcvjYPFgjGu9AMSjvr7+INHwEg3m2eSPWAiQIBHE6cGsVtnxSvqYDokHcbSQIBEEMatVNhMkHgRBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEMQR8/8DB5raEvDD5SgAAAAASUVORK5CYII='),WHEEL=img('iVBORw0KGgoAAAANSUhEUgAAABwAAAAcCAYAAAByDd+UAAAWfmNhQlgAABZ+anVtYgAAAB5qdW1kYzJwYQARABCAAACqADibcQNjMnBhAAAAFlhqdW1iAAAAR2p1bWRjMm1hABEAEIAAAKoAOJtxA3VybjpjMnBhOjQ0NzUxYzhiLTJmN2YtNDkzNC1hMzQwLTkzYTBkYjg4MmRhOAAAAAOTanVtYgAAAClqdW1kYzJhcwARABCAAACqADibcQNjMnBhLmFzc2VydGlvbnMAAAAAuGp1bWIAAABEanVtZGNib3IAEQAQgAAAqgA4m3ETYzJwYS5pbmdyZWRpZW50LnYzAAAAABhjMnNoRQB4NZvH8uhWpDJXD7B5zgAAAGxjYm9yo2lkYzpmb3JtYXRpaW1hZ2UvcG5namluc3RhbmNlSUR4LHhtcDppaWQ6ZWQxNDg0MjItMTFhZS00Zjg0LTg0ZWYtZWEyODA3OTlhMjllbHJlbGF0aW9uc2hpcGhwYXJlbnRPZgAAAeJqdW1iAAAAQWp1bWRjYm9yABEAEIAAAKoAOJtxE2MycGEuYWN0aW9ucy52MgAAAAAYYzJzaNamAj3wY466jdf0X4BgiJEAAAGZY2JvcqJnYWN0aW9uc4KiZmFjdGlvbmtjMnBhLm9wZW5lZGpwYXJhbWV0ZXJzoWtpbmdyZWRpZW50c4GiY3VybHgtc2VsZiNqdW1iZj1jMnBhLmFzc2VydGlvbnMvYzJwYS5pbmdyZWRpZW50LnYzZGhhc2hYIIrnWwucFaMWNS2v5PVVwMv70F1vRS4/KzGEnGJooN+/pGZhY3Rpb254HWNvbS5hbnRocm9waWMuY2xhdWRlLnByb3ZpZGVkanBhcmFtZXRlcnOheB9jb20uYW50aHJvcGljLm9yaWdpbi1jb25maWRlbmNlZ3Vua25vd25rZGVzY3JpcHRpb254ZkNsYXVkZSBwcm92aWRlZCB0aGlzIGZpbGUgYXQgdGhlIHJlcXVlc3Qgb2YgYSB1c2VyIGFuZCBtYXkgaGF2ZSBjcmVhdGVkIG9yIG1vZGlmaWVkIHRoZSBmaWxlIGNvbnRlbnRzLm1zb2Z0d2FyZUFnZW50oWRuYW1lZkNsYXVkZXJhbGxBY3Rpb25zSW5jbHVkZWT1AAAAyGp1bWIAAABAanVtZGNib3IAEQAQgAAAqgA4m3ETYzJwYS5oYXNoLmRhdGEAAAAAGGMyc2i966We3wHcz3YL14xvKUHVAAAAgGNib3KlY2FsZ2ZzaGEyNTZjcGFkTQAAAAAAAAAAAAAAAABkaGFzaFggEjzrOD1egqQmY5CmAsuP9paUq4G4wZO0rL6tDd69R6tkbmFtZW5qdW1iZiBtYW5pZmVzdGpleGNsdXNpb25zgaJlc3RhcnQYIWZsZW5ndGgZFooAAAI+anVtYgAAACdqdW1kYzJjbAARABCAAACqADibcQNjMnBhLmNsYWltLnYyAAAAAg9jYm9ypWNhbGdmc2hhMjU2aXNpZ25hdHVyZXhNc2VsZiNqdW1iZj0vYzJwYS91cm46YzJwYTo0NDc1MWM4Yi0yZjdmLTQ5MzQtYTM0MC05M2EwZGI4ODJkYTgvYzJwYS5zaWduYXR1cmVqaW5zdGFuY2VJRHgseG1wOmlpZDo3Y2Y5NjZkNS03M2Q0LTRjOTYtYTZmOS1lYmU3NGU5ZmI0NzJyY3JlYXRlZF9hc3NlcnRpb25zg6JjdXJseC1zZWxmI2p1bWJmPWMycGEuYXNzZXJ0aW9ucy9jMnBhLmluZ3JlZGllbnQudjNkaGFzaFggiudbC5wVoxY1La/k9VXAy/vQXW9FLj8rMYScYmig37+iY3VybHgqc2VsZiNqdW1iZj1jMnBhLmFzc2VydGlvbnMvYzJwYS5hY3Rpb25zLnYyZGhhc2hYIKA4j4JGhTlF0p+vgyNL2uXrLN0YSGRz2T+Ak8WOvjfbomN1cmx4KXNlbGYjanVtYmY9YzJwYS5hc3NlcnRpb25zL2MycGEuaGFzaC5kYXRhZGhhc2hYIJhOipADgtb6wh3pItSlnC89My+xVgiriNLB0E0NP7CMdGNsYWltX2dlbmVyYXRvcl9pbmZvo2RuYW1lb0FudGhyb3BpYyBGaWxlc2d2ZXJzaW9uZTEuMC4wa3NwZWNWZXJzaW9uZTIuNC4wAAAQOGp1bWIAAAAoanVtZGMyY3MAEQAQgAAAqgA4m3EDYzJwYS5zaWduYXR1cmUAAAAQCGNib3LShFkCEqIBJhghWQIKMIICBjCCAY2gAwIBAgIUQOWgCu7COdC+uIP6BkIFPWdVEwAwCgYIKoZIzj0EAwMwSTEXMBUGA1UEChMOQW50aHJvcGljLCBQQkMxLjAsBgNVBAMTJUFudGhyb3BpYyBDb250ZW50IENyZWRlbnRpYWxzIFJvb3QgQ0EwHhcNMjYwODA3MTg0MzU2WhcNMjgwODA2MTk0MzU2WjBEMRcwFQYDVQQKEw5BbnRocm9waWMsIFBCQzEpMCcGA1UEAxMgQW50aHJvcGljIENsYXVkZSBDb250ZW50IFNpZ25pbmcwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASYegpry1AYBRTVNL1CpTlbROnY3dey+UrsF9C3phYrATN3ZHf93Mo8RQN0KOUuOn19P4oWNFWe5n2/She9N7eTo1gwVjAOBgNVHQ8BAf8EBAMCB4AwFQYDVR0lBA4wDAYKKwYBBAGD6F4CATAMBgNVHRMBAf8EAjAAMB8GA1UdIwQYMBaAFM5R4gSBTmRbI/jjxM+aPpzB11zCMAoGCCqGSM49BAMDA2cAMGQCMDFzHRSeAXrSy1WOzkbhPZ6Km2wGTmZ/2gK18k8BQGXyqz88Rdrz6CTX9flAnYNVxgIwcF9c3fVhqmJKpi+UhasNUMko69cyX6STPfta3Q8EjyzDjzoyrol46FP6VFHhvUcJoWNwYWRZDZ4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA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'),PROP=img('iVBORw0KGgoAAAANSUhEUgAAAAwAAABaCAYAAACMorcNAAAWfmNhQlgAABZ+anVtYgAAAB5qdW1kYzJwYQARABCAAACqADibcQNjMnBhAAAAFlhqdW1iAAAAR2p1bWRjMm1hABEAEIAAAKoAOJtxA3VybjpjMnBhOmM4OWM0MWM1LWM2NzUtNDQxZC1iMDk2LTUyZjNjYmNlZmJkZAAAAAOTanVtYgAAAClqdW1kYzJhcwARABCAAACqADibcQNjMnBhLmFzc2VydGlvbnMAAAAAuGp1bWIAAABEanVtZGNib3IAEQAQgAAAqgA4m3ETYzJwYS5pbmdyZWRpZW50LnYzAAAAABhjMnNosmTWpNGHNXCqbHA/nZptsQAAAGxjYm9yo2lkYzpmb3JtYXRpaW1hZ2UvcG5namluc3RhbmNlSUR4LHhtcDppaWQ6MzdlZjk3NjgtYTQ5MS00NmM4LWIxYjAtOTJiYTdiZWFjNGIxbHJlbGF0aW9uc2hpcGhwYXJlbnRPZgAAAeJqdW1iAAAAQWp1bWRjYm9yABEAEIAAAKoAOJtxE2MycGEuYWN0aW9ucy52MgAAAAAYYzJzaJj6ZIgIYIGw2d5aWDc3QT4AAAGZY2JvcqJnYWN0aW9uc4KiZmFjdGlvbmtjMnBhLm9wZW5lZGpwYXJhbWV0ZXJzoWtpbmdyZWRpZW50c4GiY3VybHgtc2VsZiNqdW1iZj1jMnBhLmFzc2VydGlvbnMvYzJwYS5pbmdyZWRpZW50LnYzZGhhc2hYIDF7mlHo25a68DeNznfvnfmmEdmg/fjqj6phBmJXY3fMpGZhY3Rpb254HWNvbS5hbnRocm9waWMuY2xhdWRlLnByb3ZpZGVkanBhcmFtZXRlcnOheB9jb20uYW50aHJvcGljLm9yaWdpbi1jb25maWRlbmNlZ3Vua25vd25rZGVzY3JpcHRpb254ZkNsYXVkZSBwcm92aWRlZCB0aGlzIGZpbGUgYXQgdGhlIHJlcXVlc3Qgb2YgYSB1c2VyIGFuZCBtYXkgaGF2ZSBjcmVhdGVkIG9yIG1vZGlmaWVkIHRoZSBmaWxlIGNvbnRlbnRzLm1zb2Z0d2FyZUFnZW50oWRuYW1lZkNsYXVkZXJhbGxBY3Rpb25zSW5jbHVkZWT1AAAAyGp1bWIAAABAanVtZGNib3IAEQAQgAAAqgA4m3ETYzJwYS5oYXNoLmRhdGEAAAAAGGMyc2jRZZeLNmjEhhww7m6FFkvpAAAAgGNib3KlY2FsZ2ZzaGEyNTZjcGFkTQAAAAAAAAAAAAAAAABkaGFzaFggXqD0B5pVpt5NahQq40B/DdMLeqByL4EqDPAmnxEGMMZkbmFtZW5qdW1iZiBtYW5pZmVzdGpleGNsdXNpb25zgaJlc3RhcnQYIWZsZW5ndGgZFooAAAI+anVtYgAAACdqdW1kYzJjbAARABCAAACqADibcQNjMnBhLmNsYWltLnYyAAAAAg9jYm9ypWNhbGdmc2hhMjU2aXNpZ25hdHVyZXhNc2VsZiNqdW1iZj0vYzJwYS91cm46YzJwYTpjODljNDFjNS1jNjc1LTQ0MWQtYjA5Ni01MmYzY2JjZWZiZGQvYzJwYS5zaWduYXR1cmVqaW5zdGFuY2VJRHgseG1wOmlpZDoxN2QyMDI3YS1kMmFlLTRmNDMtYTBiMy1lNTRlOGZjMGViYmRyY3JlYXRlZF9hc3NlcnRpb25zg6JjdXJseC1zZWxmI2p1bWJmPWMycGEuYXNzZXJ0aW9ucy9jMnBhLmluZ3JlZGllbnQudjNkaGFzaFggMXuaUejblrrwN43Od++d+aYR2aD9+OqPqmEGYldjd8yiY3VybHgqc2VsZiNqdW1iZj1jMnBhLmFzc2VydGlvbnMvYzJwYS5hY3Rpb25zLnYyZGhhc2hYINzPpfsFEYm0zjmAAyyV8KmTDPVX5xQVG9YmnG5YSYPRomN1cmx4KXNlbGYjanVtYmY9YzJwYS5hc3NlcnRpb25zL2MycGEuaGFzaC5kYXRhZGhhc2hYIMEDTqq9Q5veyS7VNy6xIeOy2vnv9vC36buHQV1S0Ta8dGNsYWltX2dlbmVyYXRvcl9pbmZvo2RuYW1lb0FudGhyb3BpYyBGaWxlc2d2ZXJzaW9uZTEuMC4wa3NwZWNWZXJzaW9uZTIuNC4wAAAQOGp1bWIAAAAoanVtZGMyY3MAEQAQgAAAqgA4m3EDYzJwYS5zaWduYXR1cmUAAAAQCGNib3LShFkCEqIBJhghWQIKMIICBjCCAY2gAwIBAgIUQOWgCu7COdC+uIP6BkIFPWdVEwAwCgYIKoZIzj0EAwMwSTEXMBUGA1UEChMOQW50aHJvcGljLCBQQkMxLjAsBgNVBAMTJUFudGhyb3BpYyBDb250ZW50IENyZWRlbnRpYWxzIFJvb3QgQ0EwHhcNMjYwODA3MTg0MzU2WhcNMjgwODA2MTk0MzU2WjBEMRcwFQYDVQQKEw5BbnRocm9waWMsIFBCQzEpMCcGA1UEAxMgQW50aHJvcGljIENsYXVkZSBDb250ZW50IFNpZ25pbmcwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASYegpry1AYBRTVNL1CpTlbROnY3dey+UrsF9C3phYrATN3ZHf93Mo8RQN0KOUuOn19P4oWNFWe5n2/She9N7eTo1gwVjAOBgNVHQ8BAf8EBAMCB4AwFQYDVR0lBA4wDAYKKwYBBAGD6F4CATAMBgNVHRMBAf8EAjAAMB8GA1UdIwQYMBaAFM5R4gSBTmRbI/jjxM+aPpzB11zCMAoGCCqGSM49BAMDA2cAMGQCMDFzHRSeAXrSy1WOzkbhPZ6Km2wGTmZ/2gK18k8BQGXyqz88Rdrz6CTX9flAnYNVxgIwcF9c3fVhqmJKpi+UhasNUMko69cyX6STPfta3Q8EjyzDjzoyrol46FP6VFHhvUcJoWNwYWRZDZ4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2WEAY1SWr798BvTHsauRX120v3uk+DyqHGLHNKJUyzfRB24ra/uqqwYplQV5I9yGKGhOIwVC77FFHOJwqLDs3TS+IItPPjwAABCJJREFUeJztmM1qW1cUhb91rhLHsRsnUAwNeCLcNIgkE1G1hQaP+wB6r76HHqBjk0GxW3UQqAvFaGJIwRQSp3EcJ9JZHZxz/2QrlgcdFLInvhz2unvtH92ztqFhOzs7HYCHjwY/fvVo8Fs+VtNHc8/u9XrrsVg/CKHYsuO3fzzf24NhAaMZQKjch8MA4GLjGylsCYH5IUU+rl5cAXaO02GM06eSiI7Y8SnA7u5uvADY3d10Iha+w+AYAT3p9vsbQCzplwAljsNCeMs2gIF7q+8695v51jkAD/rH90D3jbE9C6Eo6HgrpThsAlLCxfu3PUkb2BFAEtOpvwY4zjkmwDDBHHVLEpA4ZdBqk0VoVshoIAkbC2Qbm0GzUq0cIHaYM8mts9AqKXpinCoiyY4YbX/R798uS5sjjJz53sXVvCidsf75+9WVVgRSzQGv0UDYQGQlxnfrJcOQ3+THj7+/BzxITSvPYwxFcdtF+BJSL6qkQ/jHdl3OmpWZzajOK8DZWacjNFc1G4TgRg3IY12shJ6KsOHUZWV3S8J4ADCZTELITWYmdZQpXGJVLyoKmuEFzi2rAXCjZDLvJKmOMJlM0k8TV3PUeElrnsbjbmxW5cIcXRrhStJAGqNrAWqrk26EnTe7pDtyGI+7MR8ObKPmx00KdgSpt709uAPEpSIIOmtrq2Euh7jIH4zhVTuHK+zip3JZawK00GsB4OrJS4D0AahrfYnJOj+/WZQR4vb24A5SL9e8RdN2DKG4oxvqVZTW1laDFg6fARGjqgjAq1zrpXKow18XsJR9AnwC/D8B1/kB3c2X5ZKA09OzaJhe7pIuyhBcqcpweLj/GvtACpTiqqQpKcQ4e+0PPsiAYSlCFkQALK+svJ/Trf/hp/J6tizgopr5KFYI7ra9bC+skmF6enqWVGW/n6SDxH6SOo3k7Zh7c3B4uP8aCEtFqHs0nFdgV9uSgHDJ08Lha9MN3W6SDkL7tlFjzJ2GD4l9gH5/0kgaPlDK6I9FqA6Lti5ZmM0oPxT21PkCvMQaEUajCDA7jweexROlazeL96T5hPYBut2G5ltdnU6N5ySNlK/XDxdyiPEzKe0zzXQBURQ1TzX++uGjwV4IYRDjbJYUvoT9tiA+/P33X49ozFK5Y5ySVsqKEIHzEG69KUOWa1kW537V8C9Fy5u/b56dt3Kol1M/VymnbUsB4cO/xuO32ddzwxcuzJOt1lnasjY380y4mqf5OdrZ2WmoytxuBb/LO1A9gPbZhQiQu33z9oHtk1Jk2abT0S8Am5lFK4c/x5svwS+U9r4ixtmMqY4ARqNRC+By7zc6yg0X8PLs1vRF7dNc8cvSOv6MQCEAfj4Zj0/KkrYAZaVC6DyzTVBACs+aFWrnkMdcs5M9Ox45rZg/QXO5nbNl/hHyL0UZ3yvH5F60AAAAAElFTkSuQmCC');
+const cv=document.querySelector('canvas'),g=cv.getContext('2d'),TAU=Math.PI*2,D=Math.PI/180;
+const KT=1.94384,FT=3.28084,FPM=196.85,LB=.224809,M=1000,S=9,AR=7,TMAX=4500,DT=1/120;
+const INK='#242832',CARD='#fbf9f4',RED='#a83228',BLUE='#26547c',BG='#efeade',DIM='#c4bcaa',GREEN='#2e704a',PURPLE='#5e4480',AMBER='#b06a18';
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v)),smooth=t=>{t=clamp(t,0,1);return t*t*(3-2*t)},rand=(a,b)=>a+Math.random()*(b-a);
+const n0=v=>Math.round(v).toLocaleString('en');
+let p,air=[],wreck=null,clock=0,page=0,guide=true,force=null,hits=[],drag=null,said={};
+
+// ---- flight physics ----
+function reset(){p={req:3,thr:0,x:0,h:0,vx:0,vy:0,aoa:0,sep:0,nose:0,q:0,gearDown:true,gear:1,brakeOut:false,brake:0,wheels:false,ground:true,crash:0};forces();wreck=null}
+function forces(){const a=p.aoa*D;p.V=Math.hypot(p.vx,p.vy);p.gamma=p.V>.5?Math.atan2(p.vy,p.vx):0;
+ p.rho=1.225*Math.pow(1-2.25577e-5*Math.max(0,p.h),4.2559);const cl=.02+.085*p.aoa,s=p.sep;
+ const cd=.027+cl*cl/(Math.PI*.65*AR)+.0004*Math.max(0,Math.abs(p.aoa)-6)**2+.00008*(p.req-3)**2;
+ p.cl=(1-s)*cl+s*Math.sin(2*a);p.cd=((1-s)*cd+s*(.18+2*Math.sin(a)**2)+.015*p.gear)*(1+.9*p.brake);
+ const q=.5*p.rho*p.V*p.V*S;p.lift=q*p.cl;p.drag=q*p.cd;p.weight=M*9.81;p.thrust=p.thr*TMAX}
+function parts(){const c=Math.cos(p.nose),n=Math.sin(p.nose),b=(X,Y,r=0)=>(X*n-Y*c)*45+r;
+ const o={belly:Math.max(b(-1,-.66),b(1,-.5)),nose:b(-3.66,0),tail:b(3.9,.05),top:Math.max(b(3.75,1.68),b(-.5,1.08))};
+ if(p.gear>.95)o.wheels=Math.max(b(-2.3,-.9,14),b(.3,-.9,14));return o}
+const floor=()=>(Math.max(...Object.values(parts()))-54)/4;
+function step(dt){
+ if(p.crash>0){p.crash-=dt;if(p.crash<=0)reset();return}
+ p.gear+=clamp(p.gearDown-p.gear,-dt/2,dt/2);p.brake+=clamp(p.brakeOut-p.brake,-dt,dt);
+ let target=p.req;const speed=Math.hypot(p.vx,p.vy),height=p.h-floor();
+ if(p.req==3&&!p.ground&&p.V>15){const steady=Math.asin(clamp((p.thrust-p.drag)/p.weight,-.5,.5));
+  target=Math.min(p.req-clamp(.4*(p.gamma-steady)/D,-4,4),13)}
+ if(!p.ground&&height<60&&p.vy<0&&p.gear>.95&&p.req>=3&&p.thr<.6&&p.V>25){
+  const load=1+clamp((-Math.max(1.5,height*.15)-p.vy)*.25,-.2,.6);
+  target=clamp((load*p.weight/(.5*p.rho*p.V*p.V*S)-.02)/.085,-2,12)}
+ let turn;
+ if(p.ground){const pull=Math.max(0,p.req-3),want=pull?Math.min(13,3+pull)*smooth((speed-22)/12):0;turn=8*(want*D-p.nose)}
+ else turn=8*(target-p.aoa)*D*clamp((speed/35)**2,.15,1);
+ p.q=clamp(p.q+(turn-4.5*p.q)*dt,-25*D,25*D);p.nose+=p.q*dt;
+ if(p.ground&&p.nose<0)p.nose=p.q=0;
+ let a=p.nose-(speed>.5?Math.atan2(p.vy,p.vx):0);a-=TAU*Math.round(a/TAU);p.aoa=a/D;
+ const sep=p.aoa>0?smooth((p.aoa-14)/8):smooth((-p.aoa-11)/7);p.sep+=(sep-p.sep)*dt/.3;forces();
+ const c=Math.cos(p.gamma),s=Math.sin(p.gamma);
+ let fx=p.thrust*Math.cos(p.nose)-p.drag*c-p.lift*s,fy=p.thrust*Math.sin(p.nose)-p.drag*s+p.lift*c-p.weight;
+ p.ground=p.h<=floor()+.05&&fy<=0;
+ if(p.ground){if(p.vx>0)fx+=(p.gear<.95?.6:p.wheels?.5:.025)*fy;p.vx=Math.max(0,p.vx+fx/M*dt);p.vy=0}
+ else{p.vx+=fx/M*dt;p.vy+=fy/M*dt}
+ p.x+=p.vx*dt;p.h+=p.vy*dt;const f=floor();
+ if(p.h<f){if(!p.ground&&p.vy<-.5){touchDown();if(p.crash>0)return}p.h=f;p.vy=Math.max(0,p.vy)}}
+function touchDown(){const o=parts(),part=Object.keys(o).reduce((a,b)=>o[a]>o[b]?a:b);
+ const att=Math.atan2(Math.sin(p.nose),Math.cos(p.nose))/D,speed=Math.hypot(p.vx,p.vy);
+ if(-p.vy<=(part=='wheels'?10:4)&&att>-10&&att<18&&part!='top'&&part!='nose'){p.ground=true;if(p.req<=3)p.nose=p.q=0;return}
+ const kind=Math.atan2(-p.vy,Math.abs(p.vx))>30*D?'dive':speed>30?'slide':'thud';
+ let why={dive:'Flew into the ground nose first.',slide:'Hit the runway at speed and broke up.',thud:'Dropped too hard.'}[kind];
+ if(part=='belly'&&kind!='dive')why='Hit the ground with the wheels up.';
+ breakUp(kind);p.why=why;p.crash=4.5;p.h=floor();p.vx=p.vy=p.sep=0;forces();p.thrust=0}
+
+// ---- wreck: pieces keep the impact speed, then bounce and slide ----
+function breakUp(kind){const gy=354+floor()*4,c=Math.cos(p.nose),s=Math.sin(p.nose),vx=p.vx,vy=Math.abs(p.vy);
+ wreck={kind,age:0,fire:[],bits:[[0,130,-145],[130,80,-40],[210,90,45],[300,120,135]].map(([sx,w,at])=>{
+  const b={sx,w,x:600+c*at,y:Math.min(gy-20,gy-40-s*at),a:-p.nose,spin:rand(-7,7)*(kind=='thud'?.2:1)};
+  if(kind=='dive'){b.vx=vx*2+rand(-1.6,1.6)*vy;b.vy=-rand(.3,1)*vy*3}
+  else if(kind=='slide'){b.vx=vx*4*rand(.4,1);b.vy=-vy*4-rand(30,220)}
+  else{b.vx=vx*4+rand(-60,60);b.vy=-rand(40,140)}return b})};
+ for(let i=0;i<(kind=='thud'?60:140);i++)wreck.fire.push({x:600+rand(-25,25),y:gy,r:rand(3,12),
+  vx:kind=='slide'?Math.sign(vx||1)*rand(40,600):rand(-110,110),vy:kind=='dive'?-rand(40,450):-rand(0,120),
+  c:kind=='thud'?'#968770':['#ffdc5a','#f58c1e','#c83c1e','#5a5550'][i%4]})}
+function drawWreck(dt){const gy=354+p.h*4,w=wreck;w.age+=dt;
+ for(const b of w.bits){b.vy+=500*dt;b.x+=b.vx*dt;b.y+=b.vy*dt;b.a+=b.spin*dt;
+  if(b.y+30>gy){b.y=gy-30;if(b.vy>60){b.vy*=-.3;b.vx*=.75;b.spin*=.6}else{b.vy=0;b.vx-=Math.sign(b.vx)*Math.min(Math.abs(b.vx),260*dt);b.spin*=1-6*dt}}
+  g.save();g.translate(b.x,b.y);g.rotate(b.a);g.drawImage(PLANE,b.sx,0,b.w,240,-b.w/2,-120,b.w,240);g.restore()}
+ if(w.kind=='dive'&&w.age<.6){g.beginPath();g.arc(600,gy,40+600*w.age,0,TAU);g.strokeStyle=AMBER;g.lineWidth=4;g.stroke()}
+ for(const f of w.fire){f.x+=f.vx*dt;f.y+=f.vy*dt;f.vx*=1-1.4*dt;f.vy+=(f.c=='#5a5550'?-50:260)*dt;if(f.y>gy){f.y=gy;f.vy=0}
+  const r=f.r*Math.max(0,1-w.age/3.5)*(1+w.age);if(r>1)dot(f.x,f.y,r,f.c)}}
+
+// ---- airflow ----
+function csqrt(x,y){const r=Math.hypot(x,y);return[Math.sqrt((r+x)/2),(y<0?-1:1)*Math.sqrt(Math.max(0,r-x)/2)]}
+function velocity(x,y,a,circ){const [a1,b1]=csqrt(x-2,y),[a2,b2]=csqrt(x+2,y),rx=a1*a2-b1*b2,ry=a1*b2+b1*a2;
+ let zx=(x+rx)/2,zy=(y+ry)/2;const ox=(x-rx)/2,oy=(y-ry)/2;
+ if(Math.hypot(ox+.08,oy-.05)>Math.hypot(zx+.08,zy-.05)){zx=ox;zy=oy}
+ const dx=zx+.08,dy=zy-.05,m=dx*dx+dy*dy,ix=dx/m,iy=-dy/m,R2=1.08**2+.05**2;
+ const sx=ix*ix-iy*iy,sy=2*ix*iy,c=Math.cos(a),s=Math.sin(a),k=circ/TAU;
+ const wx=c-R2*(c*sx-s*sy)-k*iy,wy=-s-R2*(c*sy+s*sx)+k*ix;
+ const n=(zx*zx+zy*zy)**2;let jx=1-(zx*zx-zy*zy)/n,jy=2*zx*zy/n;if(Math.hypot(jx,jy)<.12){jx=.12;jy=0}
+ const j=jx*jx+jy*jy;let u=(wx*jx+wy*jy)/j,v=-(wy*jx-wx*jy)/j;
+ for(const [pos,q] of [[-3,1.1],[3.2,-1.1]]){const ex=x-pos,l=Math.max(ex*ex+y*y,.15);u+=q/TAU*ex/l;v+=q/TAU*y/l}
+ const f=Math.max(1,Math.hypot(u,v)/2.5);return[u/f,v/f]}
+function airflow(o,dt,floorY){if(o.V<3)return;
+ if(!air.length)for(let i=0;i<350;i++)air.push({x:rand(-14,14),y:rand(-7.5,7.5)});
+ const dx=-Math.cos(o.gamma),dy=-Math.sin(o.gamma),c=Math.cos(o.nose),s=Math.sin(o.nose),a=o.aoa*D,side=a<0?-1:1,move=o.V*.12*dt;
+ for(const w of air){let u=dx,v=dy;const near=smooth((8-Math.hypot(w.x,w.y))/5);
+  if(near){const X=-(w.x*c+w.y*s),Y=-w.x*s+w.y*c,start=2-3.6*o.sep;
+   const top=o.sep>.05&&X>start&&X<9?.25+(X-start)*o.sep*Math.tan(Math.min(Math.abs(a),.7))*.9:0;
+   if(top&&Y*side>-.1&&Y*side<top){u=.3*dx+rand(-1.6,1.6);v=.3*dy+rand(-1.6,1.6)}
+   else{const [vx,vy]=velocity(X,Y,a,2*o.cl),ex=vx-Math.cos(a),ey=-(vy-Math.sin(a));
+    u-=near*(c*ex-s*ey);v-=near*(s*ex+c*ey)}}
+  w.x+=u*move;w.y+=v*move;
+  if(Math.abs(w.x)>14){w.x-=Math.sign(w.x)*28;w.y=rand(-7.5,7.5)}else if(Math.abs(w.y)>7.5){w.y-=Math.sign(w.y)*15;w.x=rand(-14,14)}
+  if(w.y>=floorY)dot(600+w.x*45,300-w.y*45,2,'#7a94aa')}}
+
+// ---- drawing helpers ----
+function rect(x,y,w,h,fill,stroke){g.fillStyle=fill;g.fillRect(x,y,w,h);if(stroke){g.strokeStyle=stroke;g.lineWidth=1.5;g.strokeRect(x,y,w,h)}}
+function dot(x,y,r,c){g.beginPath();g.arc(x,y,r,0,TAU);g.fillStyle=c;g.fill()}
+function line(pts,c,w=2){g.beginPath();pts.forEach(q=>g.lineTo(...q));g.strokeStyle=c;g.lineWidth=w;g.stroke()}
+function text(t,x,y,c=INK,size=15,align='left'){g.font=`bold ${size}px Arial`;g.fillStyle=c;g.textAlign=align;g.textBaseline='middle';g.fillText(t,x,y)}
+function tag(t,x,y,c=INK){g.font='bold 15px Arial';const w=g.measureText(t).width+10;rect(x-w/2,y-11,w,22,BG);text(t,x,y,c,15,'center')}
+function arrow(x,y,X,Y,c,w=8){const l=Math.hypot(X-x,Y-y);if(l<2)return;const u=(X-x)/l,v=(Y-y)/l,h=Math.min(16,l);line([[x,y],[X,Y]],c,w);
+ g.beginPath();g.moveTo(X+u*h,Y+v*h);g.lineTo(X-v*h*.6,Y+u*h*.6);g.lineTo(X+v*h*.6,Y-u*h*.6);g.fillStyle=c;g.fill()}
+function button(x,y,w,h,label,fn,lamp){rect(x,y,w,h,'#46494f','#141518');if(lamp)rect(x+7,y+8,8,h-16,lamp);text(label.toUpperCase(),x+w/2,y+h/2,'#fff',14,'center');hits.push({x,y,w,h,fn})}
+function sky(o){rect(0,0,1200,600,BG);for(let x=(-o.x*4%100+100)%100;x<1200;x+=100)line([[x,0],[x,600]],'#e0dacc',1);
+ for(let y=(300+o.h*4)%100;y<600;y+=100)line([[0,y],[1200,y]],'#e0dacc',1);
+ const gy=354+o.h*4;if(gy<600){rect(0,gy,1200,600-gy,'#cdc7b6');for(let x=(-o.x*4%100+100)%100-100;x<1200;x+=100)rect(x,gy+12,45,6,BLUE)}}
+function toScreen(X,Y,a){return[600-X*45*Math.cos(a)-Y*45*Math.sin(a),300+X*45*Math.sin(a)-Y*45*Math.cos(a)]}
+function plane(o){const a=o.nose;
+ for(const X of[-2.3,.3]){const w=toScreen(X,-.25-.65*o.gear,a);line([toScreen(X,-.2,a),w],INK,6);g.drawImage(WHEEL,w[0]-14,w[1]-14)}
+ g.save();g.translate(600,300);g.rotate(-a);g.drawImage(PLANE,-210,-120);const h=10+80*Math.abs(Math.sin(clock*(8+40*o.thr)));g.drawImage(PROP,156,-h/2,12,h);g.restore();
+ if(o.brake>0)line([toScreen(.9,.42,a),toScreen(.9+.95*Math.cos(70*D*o.brake),.42+.95*Math.sin(70*D*o.brake),a)],RED,7);
+ const e=(o.req-3)*1.6*D;line([toScreen(3.05,.1,a),toScreen(3.05+.85*Math.cos(e),.1+.85*Math.sin(e),a)],INK,6)}
+function gauge(x,title,val,lo,hi,stepv,out,red,bug,scale=1){const aim=(v,r)=>{const a=(135+270*(clamp(v,lo,hi)-lo)/(hi-lo))*D;return[x+Math.cos(a)*r,672+Math.sin(a)*r]};
+ dot(x,672,68,'#787c82');dot(x,672,63,'#0e0f11');
+ for(let v=lo;v<=hi;v+=stepv){const c=red!=null&&v>=red?'#eb463c':'#e6e8eb';line([aim(v,53),aim(v,62)],c);text(v/scale,...aim(v,42),c,13,'center')}
+ if(bug!=null)line([aim(bug,46),aim(bug,66)],'#ff50dc',5);line([[x,672],aim(val,55)],'#fff',4);dot(x,672,6,'#787c82');
+ text(title,x,715,'#bec3c8',13,'center');text(out,x,749,'#fff',14,'center')}
+
+// ---- flight screen ----
+function flight(dt){sky(p);airflow(p,dt,-(54+p.h*4)/45);
+ if(p.crash>0){drawWreck(dt);text(p.why+' Starting again...',830,70,RED,18,'center')}
+ else{plane(p);const up=p.gamma+Math.PI/2;
+  for(const [a,f,c,n] of[[up,p.lift,GREEN,'Lift'],[-Math.PI/2,p.weight,PURPLE,'Weight'],[p.nose,p.thrust,AMBER,'Thrust'],[p.gamma+Math.PI,p.drag,RED,'Drag']]){
+   const s=f<0?-1:1,u=Math.cos(a)*s,v=-Math.sin(a)*s,l=Math.min(Math.abs(f)/55,195),X=600+u*l,Y=300+v*l;arrow(600,300,X,Y,c);tag(`${n} ${n0(Math.abs(f)*LB)} lb`,X+u*75,Y+v*30,c)}
+  if(p.sep>.3)text('STALL: reduce angle of attack',940,60,RED,19,'center');
+  if(p.V*KT>250)text('OVERSPEED: reduce thrust',940,90,RED,19,'center');
+  if(!p.gearDown&&p.h<150&&p.vy<-1)text('GEAR IS UP: lower it to land',940,120,RED,19,'center')}
+ rect(14,44,400,196,CARD,DIM);const V=p.V.toFixed(1),r=p.rho.toFixed(3);
+ [['Lift   L = 1/2 x density x speed² x wing area x CL',INK],[`L = 0.5 x ${r} x ${V}² x 9.0 x ${p.cl.toFixed(2)} = ${n0(p.lift)} N`,GREEN],
+  ['Drag   D = 1/2 x density x speed² x wing area x CD',INK],[`D = 0.5 x ${r} x ${V}² x 9.0 x ${p.cd.toFixed(3)} = ${n0(p.drag)} N`,RED],
+  ['Weight   W = mass x gravity',INK],[`W = 1,000 x 9.81 = ${n0(p.weight)} N`,PURPLE],['Thrust   T = throttle x maximum thrust',INK],
+  [`T = ${n0(p.thrust/TMAX*100)}% x 4,500 = ${n0(p.thrust)} N`,AMBER]].forEach(([t,c],i)=>text(t,26,60+i*22,c,14));
+ text('kg/m³, m/s, m²   (1 lb of force = 4.45 N)',26,254,BLUE,13);
+ rect(0,600,1200,160,'#34383e');dot(98,680,66,'#191a1d');
+ const u=p.req>=3?(p.req-3)/17:(p.req-3)/13,ky=680+46*Math.sign(u)*Math.abs(u)**(1/1.5);line([[98,680],[98,ky]],'#aaaeb4',10);dot(98,ky,23,'#0c0c0c');dot(98,ky-6,7,'#c83c32');
+ text('PUSH',150,643,'#bec3c8',12);text('PULL',150,717,'#bec3c8',12);
+ const hgt=Math.max(0,p.h-floor())*FT;
+ gauge(265,'IAS',p.V*KT,0,300,50,n0(p.V*KT)+' kt',250);gauge(410,'AOA',p.aoa,-10,25,5,p.aoa.toFixed(1)+'°',16,p.req);
+ gauge(555,'ALT',hgt,0,5000,1000,n0(hgt)+' ft',null,null,1000);gauge(700,'V/S',p.vy*FPM,-4000,4000,2000,n0(p.vy*FPM),null,null,1000);
+ text('THROTTLE',850,614,'#fff',13,'center');rect(842,630,16,104,'#0a0a0c');rect(820,725-104*p.thr,60,18,'#0f0f0f','#c8c8cd');text(`${n0(p.thr*100)}%  ${n0(p.thrust*LB)} lb`,850,750,'#fff',13,'center');
+ button(960,610,210,44,'Wheel brakes '+(p.wheels?'on':'off'),()=>p.wheels=!p.wheels,p.wheels?'#eb503c':'#5a5f64');
+ button(960,659,210,44,'Airbrake '+(p.brakeOut?'out':'in'),()=>p.brakeOut=!p.brakeOut,p.brakeOut?'#f0b432':'#5a5f64');
+ button(960,708,210,44,'Gear '+(p.gearDown?'down':'up'),()=>{if(!p.ground)p.gearDown=!p.gearDown},p.gearDown?'#46dc6e':'#f0b432');
+ button(1070,40,110,38,'Handbook',()=>guide=true);
+ // voice warnings play if you add sounds/NAME.mp3
+ const name=p.ground||p.crash>0?null:p.sep>.2?'stall':p.V*KT>250?'overspeed':hgt<500&&p.vy*FPM<-3000?'sink_rate':null;
+ if(name&&clock-(said[name]??-9)>6){said[name]=clock;new Audio(`sounds/${name}.mp3`).play().catch(()=>{})}}
+
+// ---- handbook ----
+function graph(xl,yl,xm,x1,ym,curves){const at=(x,y)=>[560+(x-xm)/(x1-xm)*560,570-y/ym*420];
+ for(let i=0;i<6;i++){const x=xm+i*(x1-xm)/5,y=i*ym/5;line([at(x,0),at(x,ym)],DIM,1);line([at(xm,y),at(x1,y)],DIM,1);tag(+x.toFixed(1),at(x,0)[0],586);tag(+y.toFixed(1),530,at(xm,y)[1])}
+ curves.forEach(([n,c,pts],i)=>{line(pts.map(q=>at(...q)),c,3);tag(n,650+i*180,128,c)});tag(xl,840,614);tag(yl,600,104);return at}
+function note(t,x,y,tx,ty,c){line([[x,y],[tx,ty]],c,1);dot(tx,ty,4,c);tag(t,x,y,c)}
+function figure(kind,dt){
+ if(kind=='curve'){const pts=[];for(let a=0;a<25;a++){const s=smooth((a-14)/8);pts.push([a,(1-s)*(.02+.085*a)+s*Math.sin(2*a*D)])}
+  const pk=pts.reduce((a,b)=>b[1]>a[1]?b:a);rect(560+pk[0]*22.4,150,560-pk[0]*22.4,420,'#f0d5ce');
+  const at=graph('angle of attack (degrees)','lift coefficient CL',0,25,1.5,[['lift coefficient',BLUE,pts]]);
+  note('STALL starts at the peak',770,180,...at(...pk),RED);note('stalled: lift falls',1025,500,...at(...pts[20]),RED);note('more angle, more lift',940,440,...at(...pts[8]),BLUE);return}
+ if(kind=='drag'){const a=[],b=[],t=[];for(let k=80;k<=250;k+=5){const q=.5*1.225*(k/KT)**2*9,x=q*.027,y=q*(9810/q)**2/(Math.PI*.65*7);a.push([k,x]);b.push([k,y]);t.push([k,x+y])}
+  const at=graph('airspeed (knots), level flight, wheels up','drag (newtons)',80,250,3000,[['parasite',BLUE,a],['induced',AMBER,b],['total',RED,t]]);
+  note('least total drag',700,250,...at(...t.reduce((m,q)=>q[1]<m[1]?q:m)),RED);note('slow: induced drag high',770,500,...at(...b[2]),AMBER);note('fast: parasite drag high',900,210,...at(...a[28]),BLUE);return}
+ if(kind=='wind'){[['Into a 20 kt wind',60,1],['Still air',80,0],['20 kt wind from behind',100,-1]].forEach(([n,v,w],i)=>{const y=190+i*140;tag(n,600,y-35);g.drawImage(PLANE,500,y-30,168,96);
+   if(w)arrow(720,y+18,720-40*w,y+18,w>0?BLUE:RED,4);arrow(790,y,790+v*3,y,INK);tag('over the ground '+v+' kt',900,y-20);arrow(790,y+34,1030,y+34,GREEN);tag('over the wing 80 kt',900,y+56,GREEN)});return}
+ if(kind=='newton'){['1st law: forces balanced, speed stays the same','2nd law: 4,500 N / 1,000 kg = 4.5 m/s² (before drag)','3rd law: propeller pushes air back, air pushes plane forward'].forEach((t,i)=>{const y=200+i*150;text(t,540,y-70);g.drawImage(PLANE,720,y-50,210,120);
+   arrow(930,y+10,i?1100:1030,y+10,AMBER,6);if(i!=1)arrow(720,y+10,i?550:620,y+10,i?BLUE:RED,6)});return}
+ const aoa={stall:21,takeoff:11,landing:5,lift:7}[kind]??3,o={V:45,gamma:0,nose:aoa*D,aoa,sep:kind=='stall'?1:0,cl:kind=='stall'?.8:.02+.085*aoa,gear:1,brake:kind=='landing'?1:0,req:3,thr:.3,x:clock*4,h:600};
+ g.save();g.beginPath();g.rect(490,150,670,440);g.clip();g.translate(225,70);sky(o);airflow(o,dt,-99);plane(o);g.restore();rect(490,150,670,440,'transparent',DIM);
+ const F=(dx,dy)=>[825+dx,370+dy];
+ if(kind=='parts')for(const [n,x,y,dx,dy] of[['Propeller',1080,280,162,0],['Cockpit',930,230,20,-36],['Wing',900,500,0,0],['Fin',600,240,-153,-54],['Elevator',580,450,-162,-5],['Wheels',1040,500,104,40]])note(n,x,y,...F(dx,dy),INK);
+ if(kind=='forces')for(const [n,dx,dy,c] of[['Lift',0,-170,GREEN],['Weight',0,180,PURPLE],['Thrust',240,0,AMBER],['Drag',-240,0,RED]]){arrow(825,370,...F(dx,dy),c,force==n?8:3);
+   const [x,y]=F(dx*(1+45/Math.hypot(dx,dy)),dy*(1+45/Math.hypot(dx,dy)));button(x-40,y-15,80,30,n,()=>force=n)}
+ if(kind=='lift'){arrow(825,370,825,210,GREEN,4);note('lower pressure',990,250,855,352,BLUE);note('higher pressure',990,500,855,392,RED);for(const y of[390,425])arrow(635,y,545,y+35,BLUE,4);tag('air leaves heading down',640,500,BLUE)}
+ if(kind=='takeoff')tag('nose raised, wing at about 11 degrees',825,555);
+ if(kind=='landing')note('airbrake out',990,260,770,325,RED);
+ if(kind=='stall')note('air has separated',700,220,765,330,RED)}
+function handbook(dt){let [title,kind,words]=PAGES[page];rect(0,0,1200,760,BG);figure(kind,dt);
+ if(kind=='forces'&&force){title=force;words=FORCES[force]+'\nClick another arrow to compare.'}
+ rect(0,0,1200,24,'#1c283e');text("PILOT'S HANDBOOK   SECTION "+(page+1),50,12,'#fff',13);text(title.toUpperCase(),50,58,'#1c283e',30);line([[50,88],[440,88]],INK);
+ let y=116;g.font='bold 16px Arial';for(const para of words.split('\n')){let l='';for(const w of para.split(' ')){g.font='bold 16px Arial';if(g.measureText(l+w).width>390){text(l,50,y,INK,16);l='';y+=23}l+=w+' '}text(l,50,y,INK,16);y+=39}
+ text(`${page+1} of ${PAGES.length}`,50,720);const go=()=>{guide=false};
+ button(1000,30,170,40,'To cockpit',go);if(page)button(900,700,120,40,'Back',()=>{page--;force=null});
+ const last=page==PAGES.length-1;button(1040,700,130,40,last?'Start flying':'Next',last?go:()=>{page++;force=null})}
+
+// ---- input and main loop ----
+const pos=e=>{const r=cv.getBoundingClientRect();return[(e.clientX-r.left)*1200/r.width,(e.clientY-r.top)*760/r.height]};
+function move(e){const [,y]=pos(e);if(drag=='thr')p.thr=clamp((734-y)/104,0,1);
+ if(drag=='stick'){let u=clamp((y-680)/46,-1,1);if(Math.abs(u)<.15)u=0;u=Math.sign(u)*Math.abs(u)**1.5;p.req=Math.round((3+u*(u>=0?17:13))*2)/2}}
+cv.onpointerdown=e=>{const [x,y]=pos(e);cv.setPointerCapture(e.pointerId);
+ if(!guide&&y>600&&Math.hypot(x-98,y-680)<85)drag='stick';else if(!guide&&x>800&&x<900&&y>615)drag='thr';
+ else hits.find(h=>x>=h.x&&x<=h.x+h.w&&y>=h.y&&y<=h.y+h.h)?.fn();if(drag)move(e)};
+cv.onpointermove=e=>drag&&move(e);cv.onpointerup=cv.onpointercancel=()=>drag=null;
+let last=0,store=0;reset();
+function loop(t){const dt=Math.min((t-last)/1000||0,.1);last=t;hits=[];
+ if(guide){clock+=dt*3;handbook(dt)}else{store+=dt;while(store>=DT){step(DT);store-=DT}clock+=dt*p.V/50*3;flight(dt)}
+ requestAnimationFrame(loop)}
+requestAnimationFrame(loop);
+</script></body></html>

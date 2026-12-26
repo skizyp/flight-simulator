@@ -11,7 +11,7 @@ const UNITS={speed:{kt:[1.94384,300,50],'km/h':[3.6,600,100],mph:[2.23694,350,50
  alt:{ft:[3.28084,5000,1000],m:[1,2000,400]},vs:{'ft/min':[196.85,4000,2000],'m/s':[1,20,10]},
  force:{lb:[.224809,0],N:[1,0],kN:[.001,2]},mass:{kg:[1],lb:[2.20462]}},U={speed:'kt',alt:'ft',vs:'ft/min',force:'lb',mass:'kg'};
 const unit=k=>UNITS[k][U[k]],force_=v=>(v*unit('force')[0]).toLocaleString('en',{maximumFractionDigits:unit('force')[1]})+' '+U.force;
-const INK='#242832',CARD='#fbf9f4',RED='#a83228',BLUE='#26547c',BG='#efeade',DIM='#c4bcaa',GREEN='#2e704a',PURPLE='#5e4480',AMBER='#b06a18';
+const INK='#242832',CARD='#ffffff',RED='#a83228',BLUE='#26547c',BG='#f6f5f1',DIM='#bbbbbb',GREEN='#2e704a',PURPLE='#5e4480',AMBER='#b06a18';
 const clamp=(v,a,b)=>Math.max(a,Math.min(b,v)),smooth=t=>{t=clamp(t,0,1);return t*t*(3-2*t)},rand=(a,b)=>a+Math.random()*(b-a);
 const n0=v=>Math.round(v).toLocaleString('en');
 let p,air=[],wreck=null,clock=0,page=0,guide=true,force=null,hits=[],drag=null,said={};
@@ -99,20 +99,21 @@ function airflow(o,dt,floorY){if(o.V<3)return;
     u-=near*(c*ex-s*ey);v-=near*(s*ex+c*ey)}}
   w.x+=u*move;w.y+=v*move;
   if(Math.abs(w.x)>14){w.x-=Math.sign(w.x)*28;w.y=rand(-7.5,7.5)}else if(Math.abs(w.y)>7.5){w.y-=Math.sign(w.y)*15;w.x=rand(-14,14)}
-  if(w.y>=floorY)dot(600+w.x*45,300-w.y*45,2,'#7a94aa')}}
+  if(w.y>=floorY)dot(600+w.x*45,300-w.y*45,1.4,'#8b949c')}}
 
 // ---- drawing helpers ----
 function rect(x,y,w,h,fill,stroke){g.fillStyle=fill;g.fillRect(x,y,w,h);if(stroke){g.strokeStyle=stroke;g.lineWidth=1.5;g.strokeRect(x,y,w,h)}}
 function dot(x,y,r,c){g.beginPath();g.arc(x,y,r,0,TAU);g.fillStyle=c;g.fill()}
 function line(pts,c,w=2){g.beginPath();pts.forEach(q=>g.lineTo(...q));g.strokeStyle=c;g.lineWidth=w;g.stroke()}
-function text(t,x,y,c=INK,size=15,align='left'){g.font=`bold ${size}px Arial`;g.fillStyle=c;g.textAlign=align;g.textBaseline='middle';g.fillText(t,x,y)}
-function tag(t,x,y,c=INK){g.font='bold 15px Arial';const w=g.measureText(t).width+10;rect(x-w/2,y-11,w,22,BG);text(t,x,y,c,15,'center')}
+const font=size=>guide?`${size+1}px Georgia, serif`:`${size}px Verdana, sans-serif`;
+function text(t,x,y,c=INK,size=14,align='left'){g.font=font(size);g.fillStyle=c;g.textAlign=align;g.textBaseline='middle';g.fillText(t,x,y)}
+function tag(t,x,y,c=INK){g.font=font(14);const w=g.measureText(t).width+10;rect(x-w/2,y-11,w,22,BG);text(t,x,y,c,14,'center')}
 function arrow(x,y,X,Y,c,w=8){const l=Math.hypot(X-x,Y-y);if(l<2)return;const u=(X-x)/l,v=(Y-y)/l,h=Math.min(16,l);line([[x,y],[X,Y]],c,w);
  g.beginPath();g.moveTo(X+u*h,Y+v*h);g.lineTo(X-v*h*.6,Y+u*h*.6);g.lineTo(X+v*h*.6,Y-u*h*.6);g.fillStyle=c;g.fill()}
-function button(x,y,w,h,label,fn,lamp){rect(x,y,w,h,'#46494f','#141518');if(lamp)rect(x+7,y+8,8,h-16,lamp);text(label.toUpperCase(),x+w/2,y+h/2,'#fff',14,'center');hits.push({x,y,w,h,fn})}
-function sky(o){rect(0,0,1200,600,BG);for(let x=(-o.x*4%100+100)%100;x<1200;x+=100)line([[x,0],[x,600]],'#e0dacc',1);
- for(let y=(300+o.h*4)%100;y<600;y+=100)line([[0,y],[1200,y]],'#e0dacc',1);
- const gy=354+o.h*4;if(gy<600){rect(0,gy,1200,600-gy,'#cdc7b6');for(let x=(-o.x*4%100+100)%100-100;x<1200;x+=100)rect(x,gy+12,45,6,BLUE)}}
+function button(x,y,w,h,label,fn,lamp){rect(x,y,w,h,guide?'#fff':'#4a4d52','#222');if(lamp)dot(x+14,y+h/2,4,lamp);text(label,x+w/2,y+h/2,guide?'#111':'#eee',13,'center');hits.push({x,y,w,h,fn})}
+function sky(o){rect(0,0,1200,600,BG);for(let x=(-o.x*4%100+100)%100;x<1200;x+=100)line([[x,0],[x,600]],'#e8e7e3',1);
+ for(let y=(300+o.h*4)%100;y<600;y+=100)line([[0,y],[1200,y]],'#e8e7e3',1);
+ const gy=354+o.h*4;if(gy<600){rect(0,gy,1200,600-gy,'#c9c8c2');for(let x=(-o.x*4%100+100)%100-100;x<1200;x+=100)rect(x,gy+12,45,6,BLUE)}}
 function toScreen(X,Y,a){return[600-X*45*Math.cos(a)-Y*45*Math.sin(a),300+X*45*Math.sin(a)-Y*45*Math.cos(a)]}
 function plane(o){const a=o.nose;
  for(const X of[-2.3,.3]){const w=toScreen(X,-.25-.65*o.gear,a);line([toScreen(X,-.2,a),w],INK,6);g.drawImage(WHEEL,w[0]-14,w[1]-14)}
@@ -185,8 +186,9 @@ function figure(kind,dt){
  if(kind=='stall')note('air has separated',700,220,765,330,RED)}
 function handbook(dt){let [title,kind,words]=PAGES[page];rect(0,0,1200,760,BG);figure(kind,dt);
  if(kind=='forces'&&force){title=force;words=FORCES[force]+'\nClick another arrow to compare.'}
- rect(0,0,1200,24,'#1c283e');text("PILOT'S HANDBOOK   SECTION "+(page+1),50,12,'#fff',13);text(title.toUpperCase(),50,58,'#1c283e',30);line([[50,88],[440,88]],INK);
- let y=116;g.font='bold 16px Arial';for(const para of words.split('\n')){let l='';for(const w of para.split(' ')){g.font='bold 16px Arial';if(g.measureText(l+w).width>390){text(l,50,y,INK,16);l='';y+=23}l+=w+' '}text(l,50,y,INK,16);y+=39}
+ text("Pilot's handbook",50,28,'#666',12);text(title,50,62,'#111',28);line([[50,88],[440,88]],'#111',1);
+ text(`Figure ${page+1}. ${PAGES[page][0]}`,825,625,'#555',13,'center');
+ let y=116;for(const para of words.split('\n')){let l='';for(const w of para.split(' ')){g.font=font(15);if(g.measureText(l+w).width>390){text(l,50,y,INK,15);l='';y+=23}l+=w+' '}text(l,50,y,INK,15);y+=39}
  text(`${page+1} of ${PAGES.length}`,50,720);const go=()=>{guide=false};
  button(1000,30,170,40,'To cockpit',go);if(page)button(900,700,120,40,'Back',()=>{page--;force=null});
  const last=page==PAGES.length-1;button(1040,700,130,40,last?'Start flying':'Next',last?go:()=>{page++;force=null})}
